@@ -2,7 +2,7 @@
 name = "lithe-python-backend"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.100"
 license = "Apache-2.0"
 publish = false
 
@@ -14,6 +14,8 @@ pep440_rs = "0.7"
 serde_json = "1"
 sha2 = "0.10"
 toml = "0.9"
+tree-sitter = "0.25.10"
+tree-sitter-python = "0.25.0"
 
 [profile.release]
 strip = "symbols"

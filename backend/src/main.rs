@@ -4,6 +4,8 @@ mod discovery;
 mod inspect;
 mod pyrefly;
 mod requirements;
+mod run;
+mod run_targets;
 mod type_errors;
 mod view;
 
@@ -11,6 +13,11 @@ use lithe_plugin_sdk::Backend;
 
 fn main() {
     let mut backend = Backend::new("python-support-backend");
+    let runs = run::Runs::register(&mut backend).expect("run action functions register");
+    backend.on_contexts_changed(move |_| {
+        runs.sync_reporting();
+        Ok(())
+    });
     let launch = pyrefly::LaunchResolver::default();
     backend
         .function("pyrefly.resolveLaunch", move |params, context| {

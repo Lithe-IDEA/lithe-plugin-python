@@ -2,17 +2,39 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  platforms:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      commands: ${{ steps.matrix.outputs.commands }}
+    steps:
+      - id: matrix
+        env:
+          FULL: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+        run: |
+          if [[ "$FULL" == true ]]; then
+            echo 'commands={"include":[{"os":"ubuntu-latest","platform":"linux-x64"},{"os":"macos-latest","platform":"darwin-arm64"},{"os":"windows-latest","platform":"windows-x64"},{"os":"windows-11-arm","platform":"windows-arm64"}]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'commands={"include":[{"os":"ubuntu-latest","platform":"linux-x64"}]}' >> "$GITHUB_OUTPUT"
+          fi
+
   package:
     uses: ./.github/workflows/package.yml
 
   verify-store:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: package
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -50,21 +72,12 @@ jobs:
           "
 
   commands:
-    needs: package
+    needs: [package, platforms]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            platform: linux-x64
-          - os: macos-latest
-            platform: darwin-arm64
-          - os: windows-latest
-            platform: windows-x64
-          - os: windows-11-arm
-            platform: windows-arm64
+      matrix: ${{ fromJSON(needs.platforms.outputs.commands) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -93,6 +106,7 @@ jobs:
           node scripts/test.mjs
 
   host-e2e:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: package
     runs-on: macos-latest
     timeout-minutes: 45
