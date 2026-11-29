@@ -14,13 +14,21 @@ Pyrefly 和 debugpy 随插件包分发，Python 解释器、pytest、uv、conda�
 > [#2316](https://github.com/1lck/Lithe-IDEA/issues/2316) 的版本），旧版本不能安装，请继续用 1.1.0（支持 0.8.9 或更新版本）。
 > 各版本的变化见 [docs/releases](docs/releases)。
 
+## 当前文件与单个函数/测试运行
+
+普通 `.py` / `.pyw` 文件直接执行 `python ./文件名`，不要求 `__main__` guard；pytest 函数和类方法通过精确 node ID 单独运行。
+
+点击前重新读取文档、校验路径和版本，保存成功后才启动；rerun 会重新验证当前声明。工作区相对路径统一使用 `/`，拒绝绝对路径、盘符、反斜杠、`.`、`..` 与控制字符。gutter 使用宿主选择的 Python；旧的 Python executable 绝对路径覆盖设置只作用于原有构建流程，不覆盖新 gutter 入口。
+
+2026-11-30，Windows 11 x64 的真实运行、精确单测试、陈旧版本、保存失败、rerun 和不安全路径回归通过。截图由固定 Viva 无头宿主生成，覆盖明暗主题、中英文及 before/after/hover，见 [截图目录](docs/assets/current-file-runs/)。macOS 原生窗口仍待 CI/实机复验。后端构建工具链固定 Rust 1.100.0。
+
 ## 功能
 
 | 功能 | 说明 |
 | --- | --- |
 | 代码智能 | 补全、自动导入、跳转定义、悬停、类型诊断，由随包的 [Pyrefly](https://github.com/facebook/pyrefly) 1.4.1 提供 |
 | 识别文件 | `.py`、`.pyi`、`.pyw`；首行是 Python shebang 的无后缀脚本也按 Python 打开 |
-| 运行 | 工具栏「当前文件」运行带 `if __name__ == "__main__"` 的脚本和包里的 `__main__.py`；构建窗口列出 `[project.scripts]`、Django `manage.py`、FastAPI、Flask 等入口；「运行/调试配置 → ＋ → Python」可以手动配置脚本或模块 |
+| 运行 | 工具栏「当前文件」运行普通脚本和包里的 `__main__.py`（不要求 main guard）；构建窗口列出 `[project.scripts]`、Django `manage.py`、FastAPI、Flask 等入口；「运行/调试配置 → ＋ → Python」可以手动配置脚本或模块 |
 | 测试 | `pytest --collect-only` 收集函数、类方法、参数化用例和 doctest，组成测试树；可以运行整个套件或单个用例 |
 | 依赖 | 构建窗口的「依赖」列出所选解释器里已安装的包、版本和依赖关系，不需要 pip |
 | 任务 | `pip install -r requirements.txt`、`mypy`；有 `uv.lock` 时 `uv sync`、`uv lock`；有 `environment.yml` 或 `environment.yaml` 时 `conda env update`（两者都有时使用 `environment.yml`）；有 `ruff.toml` 或 `.ruff.toml` 时 `ruff check`、`ruff format`，优先使用项目虚拟环境里的 Ruff |
@@ -29,6 +37,7 @@ Pyrefly 和 debugpy 随插件包分发，Python 解释器、pytest、uv、conda�
 | 新建项目 | 选解释器、选是否用 venv 或 uv 建 `.venv`、是否加示例代码；创建后项目固定使用所选解释器 |
 | 工具链 | 找到项目的 `.venv`，Poetry、Pipenv、Hatch、virtualenvwrapper 建在项目外的环境，以及电脑上 uv、pyenv、conda、Homebrew、python.org 装的 Python；按 `.python-version` 和 `requires-python` 选版本，见下文“Python 解释器” |
 | 设置预览 | 语言页和构建工具页画出设置的效果和解释器的查找顺序，见下文“设置预览” |
+
 
 ## 设置
 
@@ -131,7 +140,7 @@ Pyrefly 和 debugpy 的启动结果由 Lithe 记在插件的日志通道。debug
 
 ## 本地打包
 
-需要 Node.js 22+、Rust 1.87+ 和对应的 target（`rustup target add`）。上游的 Pyrefly、debugpy、Tomli、Packaging 按 `vendor-lock.json`
+需要 Node.js 22+、Rust 1.100.0+ 和对应的 target（`rustup target add`）。上游的 Pyrefly、debugpy、Tomli、Packaging 按 `vendor-lock.json`
 的 SHA-256 下载到 `.cache/`，可以复制到其他工作树复用。
 
 ```bash

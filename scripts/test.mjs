@@ -196,6 +196,12 @@ class FramedStdioPeer {
       if (this.buffer.length < bodyStart + length) return;
       const payload = JSON.parse(this.buffer.subarray(bodyStart, bodyStart + length).toString("utf8"));
       this.buffer = this.buffer.subarray(bodyStart + length);
+      // These older smoke scenarios do not offer editor actions. Answer
+      // capability discovery so the backend's startup worker can finish.
+      if (payload.method === "lithe/host/getCapabilities" && payload.id !== undefined) {
+        this.send({ jsonrpc: "2.0", id: payload.id, result: { services: {} } });
+        continue;
+      }
       this.allReceived.push(payload);
       let consumed = false;
       for (let i = 0; i < this.waiters.length; i += 1) {
@@ -484,11 +490,16 @@ for files, selected in [((), "environment.yml"), (("environment.yaml",), "enviro
         "backend.launch",
         "debug.attach",
         "debug.launch",
+        "documents.read",
+        "documents.save",
+        "editor.actions",
         "languageServer.launch",
         "process.build",
         "project.generate",
+        "run.start",
         "toolchains.provide",
         "ui.contribute",
+        "workspace.metadata",
       ]);
 
       assert.deepEqual(variant.backend, {
@@ -758,7 +769,7 @@ for files, selected in [((), "environment.yml"), (("environment.yaml",), "enviro
       assert.deepEqual(initOk.result.capabilities.experimental.litheLogging, { version: 0 });
       assert.deepEqual(initOk.result.capabilities.experimental.litheFunctions, {
         version: 0,
-        functions: [{ id: "pyrefly.resolveLaunch" }, { id: "python.inspectEnvironment" }, { id: "settings.view" }],
+        functions: ["pyrefly.resolveLaunch", "python.collectActions", "python.inspectEnvironment", "python.rerun", "python.runAction", "settings.view"].map((id) => ({ id })),
       });
       assert.deepEqual(initOk.result.capabilities.experimental.litheToolchains, {
         version: 0,
@@ -1413,7 +1424,7 @@ for files, selected in [((), "environment.yml"), (("environment.yaml",), "enviro
 
     // Start with an intentionally malformed pyproject.toml to verify degraded -> recovered!
     writeFileSync(join(wsDir, "pyproject.toml"), "[project\nname = 'broken'\n");
-    writeFileSync(join(wsDir, "worker.py"), 'if __name__ == "__main__":\n    print("run worker")\n');
+    writeFileSync(join(wsDir, "worker.py"), 'print("run worker")\n');
     writeFileSync(join(wsDir, "conftest.py"), [
       "def pytest_sessionstart(session):",
       "    if session.config.option.collectonly:",
@@ -2217,6 +2228,13 @@ for files, selected in [((), "environment.yml"), (("environment.yaml",), "enviro
       logFiles.some((name) => name.startsWith("debugpy") && name.endsWith(".log")),
       `Expected debugpy log files in ${logDir}, got: ${logFiles.join(", ")}`,
     );
+  });
+
+  await check("current script and individual pytest actions execute through the packaged backend", () => {
+    run(process.execPath, [join(ROOT, "scripts/run/actions.mjs"), backendExecutable], {
+      cwd: ROOT,
+      env: { ...process.env, PYTEST_PYTHON: resolvePytestRuntime() },
+    });
   });
 
   await check("unpacked plugin package file manifest and SHA-256 hashes remain 100% unchanged after all workflows", () => {

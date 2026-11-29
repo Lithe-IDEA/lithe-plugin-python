@@ -34,7 +34,12 @@
     "process.build",
     "project.generate",
     "toolchains.provide",
-    "ui.contribute"
+    "ui.contribute",
+    "documents.read",
+    "documents.save",
+    "editor.actions",
+    "run.start",
+    "workspace.metadata"
   ],
   "activationEvents": [
     "onBuildSystem:conda",
@@ -42,7 +47,8 @@
     "onBuildSystem:ruff",
     "onBuildSystem:uv",
     "onDebug:debugpy",
-    "onLanguage:python"
+    "onLanguage:python",
+    "onWorkspaceOpen"
   ],
   "backend": {
     "launch": {

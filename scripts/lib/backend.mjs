@@ -64,6 +64,11 @@ export function dependencyNotices(root) {
       // The Git SDK shares its license with the sibling SDK packages.
       licenses.push(join(directory, "..", "..", "..", "LICENSE"));
     }
+    if (pkg.name === "tree-sitter" && pkg.version === "0.25.10" && licenses.length === 0) {
+      // Upstream's Cargo include list omits its MIT license. Ship the
+      // verbatim license from the same pinned upstream revision.
+      licenses.push(join(root, "third_party", "tree-sitter", "LICENSE"));
+    }
     if (licenses.length === 0 || licenses.some((path) => !existsSync(path))) {
       throw new Error(`Missing dependency license for ${pkg.name} ${pkg.version}`);
     }

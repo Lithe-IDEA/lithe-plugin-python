@@ -661,7 +661,6 @@ def inspect_file_entrypoints(root_dir: Path, rel_file_posix: str, project_select
     tree = _read_ast(fpath)
     if tree is None:
         return []
-    facts = _analyze_python_file(tree)
     has_src_dir = (root_dir / "src").is_dir() and _safe_within(root_real, root_dir / "src")
     results: list[dict] = []
 
@@ -679,7 +678,9 @@ def inspect_file_entrypoints(root_dir: Path, rel_file_posix: str, project_select
                 })
         return results
 
-    if facts["has_main_guard"]:
+    # Ordinary scripts are runnable too: Python executes their top-level code
+    # even without an explicit main function or __name__ guard.
+    if fpath.suffix in (".py", ".pyw"):
         results.append({
             "run": "main",
             "name": clean_rel,
