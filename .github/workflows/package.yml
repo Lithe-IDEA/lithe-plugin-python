@@ -48,6 +48,16 @@ jobs:
           rustup override set 1.100.0
       - name: Test backend
         run: cargo test --locked --manifest-path backend/Cargo.toml
+      - name: Install musl C toolchain for native Linux builds
+        if: endsWith(matrix.target, '-unknown-linux-musl')
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          cc_var="CC_${TARGET//-/_}"
+          printf '%s=%s\n' "$cc_var" "musl-gcc" >> "$GITHUB_ENV"
       - name: Assemble plugin archive
         shell: bash
         env:
