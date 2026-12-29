@@ -112,6 +112,17 @@
       "section": "Python Interpreter"
     },
     {
+      "id": "addContentRootToPythonPath",
+      "type": "boolean",
+      "title": "Add project root to PYTHONPATH",
+      "description": "Automatically prepend the project root directory to PYTHONPATH when running or debugging Python files from the editor, Current File, pytest, or debugger.",
+      "default": true,
+      "scope": "project",
+      "effect": "nextRun",
+      "page": { "languageID": "python" },
+      "section": "Python Interpreter"
+    },
+    {
       "id": "typeCheckingMode",
       "type": "enum",
       "title": "Type checking mode",

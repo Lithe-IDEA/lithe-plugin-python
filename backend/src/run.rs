@@ -5,8 +5,10 @@ use crate::run_targets;
 use lithe_plugin_sdk::{
     Backend, BackendHandle, Cancellation, Context, FunctionError, Subscription, WorkspaceContext,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,6 +16,8 @@ use std::time::{Duration, Instant};
 const COLLECT: &str = "python.collectActions";
 const INVOKE: &str = "python.runAction";
 const RERUN: &str = "python.rerun";
+const PLUGIN_ID: &str = "io.github.lithe-idea.python-support";
+const SETTING_ADD_CONTENT_ROOT: &str = "addContentRootToPythonPath";
 
 pub struct Runs {
     handle: BackendHandle,
@@ -50,6 +54,85 @@ fn collect(params: Value, context: &Context) -> Result<Value, FunctionError> {
     Ok(json!({"actions": actions}))
 }
 
+fn read_bool_setting(path: &Path) -> Option<bool> {
+    let text = fs::read_to_string(path).ok()?;
+    let json: Value = serde_json::from_str(&text).ok()?;
+    json.get(PLUGIN_ID)?
+        .get(SETTING_ADD_CONTENT_ROOT)?
+        .as_bool()
+}
+
+fn global_plugin_settings_path() -> Option<PathBuf> {
+    // Installed layout: <lithe_data>/plugins/<plugin_id>/<version>/bin/lithe-python-backend
+    let exe = std::env::current_exe().ok()?;
+    let version_dir = exe.parent()?.parent()?;
+    let plugin_dir = version_dir.parent()?;
+    let plugins_dir = plugin_dir.parent()?;
+    if plugins_dir.file_name().and_then(|name| name.to_str()) != Some("plugins") {
+        return None;
+    }
+    Some(plugins_dir.parent()?.join("plugin-settings.json"))
+}
+
+fn add_content_root_enabled(
+    workspace_root: Option<&str>,
+    global_settings_path: Option<&Path>,
+) -> bool {
+    if let Some(root) = workspace_root {
+        let project_settings = Path::new(root).join(".lithe").join("plugin-settings.json");
+        if let Some(value) = read_bool_setting(&project_settings) {
+            return value;
+        }
+    }
+    if let Some(global_path) = global_settings_path {
+        if let Some(value) = read_bool_setting(global_path) {
+            return value;
+        }
+    }
+    true
+}
+
+fn merge_pythonpath(root: &str, existing: Option<&str>) -> String {
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let mut parts = vec![root.to_owned()];
+    if let Some(raw) = existing {
+        for entry in raw.split(sep) {
+            if !entry.is_empty() && !parts.iter().any(|item| item == entry) {
+                parts.push(entry.to_owned());
+            }
+        }
+    }
+    parts.join(&sep.to_string())
+}
+
+fn workspace_root(host: &lithe_plugin_sdk::Host, reference: &WorkspaceContext) -> Option<String> {
+    let ctx = host.workspace().get_context(reference).ok()?;
+    if ctx["authority"]["kind"].as_str() != Some("local") {
+        return None;
+    }
+    ctx["folders"]
+        .as_array()?
+        .first()?
+        .get("path")?
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn run_environment(host: &lithe_plugin_sdk::Host, reference: &WorkspaceContext) -> Value {
+    let root = workspace_root(host, reference);
+    let global_path = global_plugin_settings_path();
+    if !add_content_root_enabled(root.as_deref(), global_path.as_deref()) {
+        return Value::Object(Map::new());
+    }
+    let entry = root.as_deref().unwrap_or(".");
+    let existing = std::env::var("PYTHONPATH").ok();
+    let merged = merge_pythonpath(entry, existing.as_deref());
+    let mut env = Map::new();
+    env.insert("PYTHONPATH".to_owned(), Value::String(merged));
+    Value::Object(env)
+}
+
 fn invoke(params: Value, context: &Context) -> Result<Value, FunctionError> {
     context.check_cancelled()?;
     let reference = context.workspace_context().ok_or_else(invalid)?;
@@ -74,9 +157,10 @@ fn invoke(params: Value, context: &Context) -> Result<Value, FunctionError> {
         .ok_or_else(invalid)?;
     host.request("lithe/host/documents/save", json!({"context": reference.to_value(), "documentID": params["documentID"], "expectedVersion": params["expectedVersion"]}))?;
     context.check_cancelled()?;
+    let environment = run_environment(host, reference);
     Ok(host.request("lithe/host/run/start", json!({"context": reference.to_value(), "label": target.name.chars().take(256).collect::<String>(),
         "process": {"executable": {"kind": "tool", "tool": "python"}, "arguments": run_targets::arguments(path, &target),
-            "workingDirectory": ".", "environment": {}}, "rerun": {"function": RERUN, "data": data}}))?)
+            "workingDirectory": ".", "environment": environment}, "rerun": {"function": RERUN, "data": data}}))?)
 }
 
 fn rerun(data: Value, context: &Context) -> Result<Value, FunctionError> {
@@ -230,5 +314,56 @@ impl Runs {
         }
         // The host withdraws all session bindings atomically at shutdown.
         self.bindings.lock().unwrap().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_pythonpath_prepends_and_deduplicates() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        assert_eq!(merge_pythonpath("/proj", None), "/proj");
+        assert_eq!(
+            merge_pythonpath("/proj", Some(&format!("/lib{sep}/proj{sep}/extra"))),
+            format!("/proj{sep}/lib{sep}/extra")
+        );
+    }
+
+    #[test]
+    fn setting_precedence_is_project_then_global_then_default_true() {
+        let tmp = std::env::temp_dir().join(format!("lithe-run-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let project = tmp.join("project");
+        fs::create_dir_all(project.join(".lithe")).unwrap();
+        let global = tmp.join("plugin-settings.json");
+
+        assert!(add_content_root_enabled(
+            Some(project.to_str().unwrap()),
+            Some(&global)
+        ));
+
+        fs::write(
+            &global,
+            r#"{"io.github.lithe-idea.python-support":{"addContentRootToPythonPath":false}}"#,
+        )
+        .unwrap();
+        assert!(!add_content_root_enabled(
+            Some(project.to_str().unwrap()),
+            Some(&global)
+        ));
+
+        fs::write(
+            project.join(".lithe/plugin-settings.json"),
+            r#"{"io.github.lithe-idea.python-support":{"addContentRootToPythonPath":true}}"#,
+        )
+        .unwrap();
+        assert!(add_content_root_enabled(
+            Some(project.to_str().unwrap()),
+            Some(&global)
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

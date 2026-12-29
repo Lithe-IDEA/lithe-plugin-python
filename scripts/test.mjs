@@ -27,7 +27,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, normalize, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readZipEntries } from "./lib/archive.mjs";
 import { backendPath } from "./lib/backend.mjs";
@@ -1831,11 +1831,32 @@ for files, selected in [((), "environment.yml"), (("environment.yaml",), "enviro
         entrypoint: epResp.result.entrypoints[0].entrypoint, runtimeArguments: ["-B"],
         arguments: ["argument with spaces"], environment: { LITHE_TEST_RUN_VALUE: "override" },
       });
+      const realWsDir = realpathSync(wsDir);
+      const expectedPythonPath = process.env.PYTHONPATH
+        ? [realWsDir, ...process.env.PYTHONPATH.split(delimiter).filter((p) => p && p !== realWsDir)].join(delimiter)
+        : realWsDir;
       assert.deepEqual(scriptLaunch.result, {
         executable: { kind: "toolchain", value: "python" },
-        arguments: ["-B", join(realpathSync(wsDir), "worker.py"), "option", "argument with spaces"],
-        workingDirectory: ".", environment: { LITHE_TEST_RUN_VALUE: "override" },
+        arguments: ["-B", join(realWsDir, "worker.py"), "option", "argument with spaces"],
+        workingDirectory: ".",
+        environment: { LITHE_TEST_RUN_VALUE: "override", PYTHONPATH: expectedPythonPath },
       });
+
+      const litheSettingsDir = join(wsDir, ".lithe");
+      mkdirSync(litheSettingsDir, { recursive: true });
+      writeFileSync(
+        join(litheSettingsDir, "plugin-settings.json"),
+        JSON.stringify({ "io.github.lithe-idea.python-support": { addContentRootToPythonPath: false } }),
+      );
+      try {
+        const disabledLaunch = await prepareRun(76, {
+          entrypoint: epResp.result.entrypoints[0].entrypoint, runtimeArguments: ["-B"],
+          arguments: ["argument with spaces"], environment: { LITHE_TEST_RUN_VALUE: "override" },
+        });
+        assert.deepEqual(disabledLaunch.result.environment, { LITHE_TEST_RUN_VALUE: "override" });
+      } finally {
+        rmSync(litheSettingsDir, { recursive: true, force: true });
+      }
 
       const moduleDir = join(wsDir, "src", "run_demo");
       mkdirSync(moduleDir, { recursive: true });

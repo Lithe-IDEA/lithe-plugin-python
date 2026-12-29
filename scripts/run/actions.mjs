@@ -49,6 +49,21 @@ try{
  document(relative,source);
  const main=(await invoke('python.collectActions',snapshot)).actions[0];assert.equal(main.icon,'run');
  await check('plain current file runs without a main guard and imports its sibling',async()=>{events.length=0;await click(main);assert.deepEqual(events,['save','start']);assert.deepEqual(launches.at(-1).process.arguments,[`./${relative}`]);assert.match(execute(launches.at(-1)),/SCRIPT_OK/);});
+ const rootPkgScript='nested/app/run_root.py';
+ write('root_pkg/__init__.py','');write('root_pkg/greet.py','VALUE = "ROOT_PKG_OK"\n');
+ write(rootPkgScript,'from root_pkg.greet import VALUE\nprint(VALUE)\n');
+ document(rootPkgScript,'from root_pkg.greet import VALUE\nprint(VALUE)\n');
+ const rootAction=(await invoke('python.collectActions',snapshot)).actions[0];
+ await check('nested script imports top-level package via PYTHONPATH by default',async()=>{
+  events.length=0;await click(rootAction);
+  assert.equal(launches.at(-1).process.environment.PYTHONPATH.split(process.platform==='win32'?';':':')[0],root);
+  assert.match(execute(launches.at(-1)),/ROOT_PKG_OK/);
+ });
+ await check('disabling addContentRootToPythonPath omits PYTHONPATH',async()=>{
+  write('.lithe/plugin-settings.json',JSON.stringify({'io.github.lithe-idea.python-support':{addContentRootToPythonPath:false}}));
+  try{await click(rootAction);assert.deepEqual(launches.at(-1).process.environment,{});}
+  finally{rmSync(join(root,'.lithe'),{recursive:true,force:true});}
+ });
  document(testRelative,testSource);const actions=(await invoke('python.collectActions',snapshot)).actions;
  const selected=actions.find(value=>value.title==='test_selected');assert.ok(selected);assert.ok(actions.find(value=>value.icon==='run-all'));
  await check('one pytest function excludes a failing sibling',async()=>{await click(selected);const output=execute(launches.at(-1));assert.match(output,/1 passed/);assert.doesNotMatch(output,/SIBLING_MUST_NOT_RUN/);});

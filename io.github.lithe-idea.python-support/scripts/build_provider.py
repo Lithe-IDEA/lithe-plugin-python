@@ -6,6 +6,7 @@ sys.dont_write_bytecode = True
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 from pathlib import Path
+import json
 import threading
 from typing import Any, Optional
 from urllib.parse import unquote, urlparse
@@ -31,6 +32,60 @@ from run_entrypoint import run_message  # noqa: E402
 
 _JUNIT_REPORT_REL = ".pytest_cache/lithe-junit.xml"
 _ENTRYPOINT_LAUNCHER = str(Path(_SCRIPTS_DIR) / "run_entrypoint.py")
+_PLUGIN_ID = "io.github.lithe-idea.python-support"
+_SETTING_ADD_CONTENT_ROOT = "addContentRootToPythonPath"
+
+
+def _read_bool_setting(path: Path) -> Optional[bool]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    plugin_cfg = data.get(_PLUGIN_ID)
+    if not isinstance(plugin_cfg, dict):
+        return None
+    val = plugin_cfg.get(_SETTING_ADD_CONTENT_ROOT)
+    return val if isinstance(val, bool) else None
+
+
+def _global_plugin_settings_path() -> Optional[Path]:
+    # Installed layout: <lithe_data>/plugins/<plugin_id>/<version>/scripts/build_provider.py
+    resolved = Path(__file__).resolve()
+    try:
+        plugins_dir = resolved.parents[3]
+    except IndexError:
+        return None
+    if plugins_dir.name != "plugins":
+        return None
+    return plugins_dir.parent / "plugin-settings.json"
+
+
+def _add_content_root_enabled(root_dir: Path) -> bool:
+    project_val = _read_bool_setting(root_dir / ".lithe" / "plugin-settings.json")
+    if project_val is not None:
+        return project_val
+    global_path = _global_plugin_settings_path()
+    if global_path is not None:
+        global_val = _read_bool_setting(global_path)
+        if global_val is not None:
+            return global_val
+    return True
+
+
+def _prepend_pythonpath(environment: dict[str, str], root_dir: Path) -> None:
+    root_str = str(root_dir)
+    if not root_str or "\x00" in root_str:
+        return
+    existing = environment.get("PYTHONPATH")
+    if existing is None:
+        existing = os.environ.get("PYTHONPATH", "")
+    parts = [root_str]
+    for entry in existing.split(os.pathsep):
+        if entry and entry not in parts:
+            parts.append(entry)
+    environment["PYTHONPATH"] = os.pathsep.join(parts)
 
 def file_uri_to_path(uri: str) -> Optional[Path]:
     parsed = urlparse(uri)
@@ -273,6 +328,8 @@ def create_build_provider_server() -> JsonRpcServer:
         ctx.raise_if_cancelled()
         _norm_root, instance_dir = _resolve_instance(params)
         python_exec, child_env = _resolve_runtime_and_env(params)
+        if _add_content_root_enabled(instance_dir):
+            _prepend_pythonpath(child_env, instance_dir)
 
         project_param = params.get("project")
         run_cwd = instance_dir
@@ -413,6 +470,8 @@ def create_build_provider_server() -> JsonRpcServer:
 
         environment = dict(params.get("environment") or {})
         environment.update(launch.get("environment") or {})
+        if _add_content_root_enabled(instance_dir):
+            _prepend_pythonpath(environment, instance_dir)
         if kind == "module":
             environment.setdefault("PYTHONIOENCODING", "utf-8")
         arguments = [
