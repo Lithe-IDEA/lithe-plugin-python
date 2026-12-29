@@ -9,6 +9,9 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const MAX_SOURCE_BYTES: u64 = 256 * 1024;
+/// Newer conda-forge `conda-meta/python-*.json` records embed full file lists
+/// and regularly reach 700-900 KiB, well above `MAX_SOURCE_BYTES`.
+const MAX_CONDA_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) enum Source {
@@ -65,6 +68,10 @@ pub(super) fn canonical_file(path: &Path, within: Option<&Path>) -> Result<Optio
 }
 
 pub(super) fn read_text(path: &Path, within: Option<&Path>) -> Result<Option<String>> {
+    read_text_limited(path, within, MAX_SOURCE_BYTES)
+}
+
+fn read_text_limited(path: &Path, within: Option<&Path>, limit: u64) -> Result<Option<String>> {
     let Some(path) = canonical_file(path, within)? else {
         return Ok(None);
     };
@@ -72,10 +79,10 @@ pub(super) fn read_text(path: &Path, within: Option<&Path>) -> Result<Option<Str
         return Ok(None);
     };
     let mut data = Vec::new();
-    file.take(MAX_SOURCE_BYTES + 1)
+    file.take(limit + 1)
         .read_to_end(&mut data)
         .map_err(io_failure)?;
-    if data.len() as u64 > MAX_SOURCE_BYTES {
+    if data.len() as u64 > limit {
         return Err(Failure::LimitExceeded);
     }
     String::from_utf8(data)
@@ -201,7 +208,7 @@ fn conda_version(home: &Path, mut step: impl FnMut() -> Result<()>) -> Result<Op
             continue;
         }
         let path = entry.path();
-        let Some(contents) = read_text(&path, Some(home))? else {
+        let Some(contents) = read_text_limited(&path, Some(home), MAX_CONDA_RECORD_BYTES)? else {
             continue;
         };
         let record: Value =
@@ -326,5 +333,74 @@ mod tests {
         let home = environment(&scratch.0, &scratch.0.join("missing/python3"));
         interpreter(&home.join("bin/python"));
         assert!(!has_safe_executable(&home, None).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod record_limit_tests {
+    use super::{conda_version, read_text, Failure, MAX_CONDA_RECORD_BYTES, MAX_SOURCE_BYTES};
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "python-support-metadata-limit-{name}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(dunce::canonicalize(path).unwrap())
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn conda_meta_record_over_256_kib_is_accepted() {
+        let scratch = Scratch::new("conda-large");
+        let home = scratch.0.join("env");
+        let meta = home.join("conda-meta");
+        fs::create_dir_all(&meta).unwrap();
+        let padding = "x".repeat(400 * 1024);
+        let record = format!(r#"{{"name":"python","version":"3.9.23","files":["{padding}"]}}"#);
+        fs::write(meta.join("python-3.9.23-h000.json"), record).unwrap();
+
+        let parsed = conda_version(&home, || Ok(())).unwrap().unwrap();
+        assert_eq!(parsed.version.to_string(), "3.9.23");
+    }
+
+    #[test]
+    fn conda_meta_record_over_limit_returns_limit_exceeded() {
+        let scratch = Scratch::new("conda-too-large");
+        let home = scratch.0.join("env");
+        let meta = home.join("conda-meta");
+        fs::create_dir_all(&meta).unwrap();
+        let oversized = vec![b' '; (MAX_CONDA_RECORD_BYTES as usize) + 1];
+        fs::write(meta.join("python-3.9.23-h000.json"), oversized).unwrap();
+
+        assert!(matches!(
+            conda_version(&home, || Ok(())),
+            Err(Failure::LimitExceeded)
+        ));
+    }
+
+    #[test]
+    fn read_text_still_enforces_256_kib_limit() {
+        let scratch = Scratch::new("general-too-large");
+        let file = scratch.0.join("pyvenv.cfg");
+        let oversized = vec![b'a'; (MAX_SOURCE_BYTES as usize) + 1];
+        fs::write(&file, oversized).unwrap();
+
+        assert!(matches!(
+            read_text(&file, Some(&scratch.0)),
+            Err(Failure::LimitExceeded)
+        ));
     }
 }
