@@ -1174,23 +1174,28 @@ for files, selected in [((), "environment.yml"), (("environment.yaml",), "enviro
       if (process.platform !== "win32") chmodSync(exePath, 0o755);
       if (isConda) {
         mkdirSync(join(dir, "conda-meta"), { recursive: true });
+        // Realistic conda-forge Python records embed full file lists and exceed 256 KiB.
+        const files = Array.from({ length: 4000 }, (_, i) => `lib/python${ver}/site-packages/pkg_${i}.py`);
         writeFileSync(
           join(dir, "conda-meta", `python-${ver}-0.json`),
-          JSON.stringify({ name: "python", version: ver }),
+          JSON.stringify({ name: "python", version: ver, files }),
         );
       } else if (kind === "venv") {
         writeFileSync(join(dir, "pyvenv.cfg"), `version_info = ${ver}\n`);
       }
     };
 
+    const brokenCondaEnvDir = join(scratch, "conda-envs", "corrupt-310");
     makeFakePythonHome(condaEnvDir, "3.11.9", "conda");
+    makeFakePythonHome(brokenCondaEnvDir, "3.10.0", "conda");
+    writeFileSync(join(brokenCondaEnvDir, "conda-meta", "python-3.10.0-0.json"), "{corrupt json");
     makeFakePythonHome(uvPyDir, "3.12.6", "base");
     makeFakePythonHome(pyenvVerDir, "3.10.14", "base");
     makeFakePythonHome(wsLocalVenv, "3.12.1");
 
     mkdirSync(join(fakeHome, ".conda"), { recursive: true });
     const condaRegistry = join(fakeHome, ".conda", "environments.txt");
-    writeFileSync(condaRegistry, `# comment\n${condaEnvDir}\n`);
+    writeFileSync(condaRegistry, `# comment\n${brokenCondaEnvDir}\n${condaEnvDir}\n`);
     writeFileSync(join(wsRoot, ".python-version"), "3.11\n");
     writeFileSync(
       join(wsRoot, "pyproject.toml"),
@@ -1301,6 +1306,7 @@ for files, selected in [((), "environment.yml"), (("environment.yaml",), "enviro
       );
       const homes = reply.result.installations.map((installation) => pathKey(installation.home));
       assert.ok(homes.includes(expectedPath(condaEnvDir)), "Expected ~/.conda/environments.txt installation");
+      assert.equal(homes.includes(expectedPath(brokenCondaEnvDir)), false, "Broken conda env must be skipped, not fail query");
       assert.ok(homes.includes(expectedPath(uvPyDir)), "Expected UV_PYTHON_INSTALL_DIR installation");
       assert.ok(homes.includes(expectedPath(pyenvVerDir)), "Expected PYENV_ROOT installation");
       assert.ok(homes.includes(expectedPath(pipenvDir)), "Expected WORKON_HOME Pipenv installation");

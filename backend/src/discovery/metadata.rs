@@ -3,12 +3,63 @@
 use super::{Failure, Result};
 use crate::requirements::{managed_release, numeric_release};
 use pep440_rs::Version;
+use serde::Deserialize;
 use serde_json::Value;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 const MAX_SOURCE_BYTES: u64 = 256 * 1024;
+/// Newer conda-forge `conda-meta/python-*.json` records embed full file lists
+/// and regularly reach 700-900 KiB, well above `MAX_SOURCE_BYTES`.
+const MAX_CONDA_RECORD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Only `name` and `version` are needed from `conda-meta/python-*.json`;
+/// streaming into this struct lets `serde_json` skip large `files` and
+/// `paths_data` arrays without building a DOM tree in memory.
+#[derive(Deserialize)]
+struct CondaRecord {
+    #[serde(default)]
+    name: Value,
+    #[serde(default)]
+    version: Value,
+}
+
+struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+    exceeded: bool,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let max = usize::try_from(self.remaining.saturating_add(1)).unwrap_or(usize::MAX);
+        let to_read = buf.len().min(max);
+        let read = self.inner.read(&mut buf[..to_read])?;
+        if read as u64 > self.remaining {
+            self.remaining = 0;
+            self.exceeded = true;
+            return Err(io::Error::other(
+                "conda metadata record exceeded byte limit",
+            ));
+        }
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Source {
@@ -81,6 +132,26 @@ pub(super) fn read_text(path: &Path, within: Option<&Path>) -> Result<Option<Str
     String::from_utf8(data)
         .map(Some)
         .map_err(|_| Failure::ProviderUnavailable)
+}
+
+fn read_conda_record(path: &Path, within: Option<&Path>) -> Result<Option<CondaRecord>> {
+    let Some(path) = canonical_file(path, within)? else {
+        return Ok(None);
+    };
+    let Some(file) = optional(File::open(path))? else {
+        return Ok(None);
+    };
+    if let Some(metadata) = optional(file.metadata())? {
+        if metadata.len() > MAX_CONDA_RECORD_BYTES {
+            return Err(Failure::LimitExceeded);
+        }
+    }
+    let mut reader = BufReader::new(BoundedReader::new(file, MAX_CONDA_RECORD_BYTES));
+    match serde_json::from_reader(&mut reader) {
+        Ok(record) => Ok(Some(record)),
+        Err(_) if reader.into_inner().exceeded => Err(Failure::LimitExceeded),
+        Err(_) => Err(Failure::ProviderUnavailable),
+    }
 }
 
 /// Mirrors the host check of an installation's program so the provider only
@@ -201,15 +272,13 @@ fn conda_version(home: &Path, mut step: impl FnMut() -> Result<()>) -> Result<Op
             continue;
         }
         let path = entry.path();
-        let Some(contents) = read_text(&path, Some(home))? else {
+        let Some(record) = read_conda_record(&path, Some(home))? else {
             continue;
         };
-        let record: Value =
-            serde_json::from_str(&contents).map_err(|_| Failure::ProviderUnavailable)?;
-        if record["name"] != "python" {
+        if record.name != "python" {
             continue;
         }
-        let Some(version) = record["version"].as_str().and_then(parse_release) else {
+        let Some(version) = record.version.as_str().and_then(parse_release) else {
             continue;
         };
         if python
@@ -326,5 +395,97 @@ mod tests {
         let home = environment(&scratch.0, &scratch.0.join("missing/python3"));
         interpreter(&home.join("bin/python"));
         assert!(!has_safe_executable(&home, None).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod record_limit_tests {
+    use super::{conda_version, read_text, Failure, MAX_CONDA_RECORD_BYTES, MAX_SOURCE_BYTES};
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "python-support-metadata-limit-{name}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(dunce::canonicalize(path).unwrap())
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn conda_meta_record_over_256_kib_is_accepted() {
+        let scratch = Scratch::new("conda-large");
+        let home = scratch.0.join("env");
+        let meta = home.join("conda-meta");
+        fs::create_dir_all(&meta).unwrap();
+        let padding = "x".repeat(400 * 1024);
+        let record = format!(
+            r#"{{"files":["{padding}"],"paths_data":{{"paths":[{{"_path":"lib/python.py","size_in_bytes":123}}]}},"name":"python","version":"3.9.23"}}"#
+        );
+        fs::write(meta.join("python-3.9.23-h000.json"), record).unwrap();
+
+        let parsed = conda_version(&home, || Ok(())).unwrap().unwrap();
+        assert_eq!(parsed.version.to_string(), "3.9.23");
+    }
+
+    #[test]
+    fn conda_meta_record_over_limit_returns_limit_exceeded() {
+        let scratch = Scratch::new("conda-too-large");
+        let home = scratch.0.join("env");
+        let meta = home.join("conda-meta");
+        fs::create_dir_all(&meta).unwrap();
+        let oversized = vec![b' '; (MAX_CONDA_RECORD_BYTES as usize) + 1];
+        fs::write(meta.join("python-3.9.23-h000.json"), oversized).unwrap();
+
+        assert!(matches!(
+            conda_version(&home, || Ok(())),
+            Err(Failure::LimitExceeded)
+        ));
+    }
+
+    #[test]
+    fn conda_meta_non_string_fields_are_ignored_like_non_python_records() {
+        let scratch = Scratch::new("conda-non-string");
+        let home = scratch.0.join("env");
+        let meta = home.join("conda-meta");
+        fs::create_dir_all(&meta).unwrap();
+        fs::write(
+            meta.join("python-0-weird.json"),
+            r#"{"name":123,"version":["3","9"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            meta.join("python-3.11.9-h000.json"),
+            r#"{"name":"python","version":"3.11.9"}"#,
+        )
+        .unwrap();
+
+        let parsed = conda_version(&home, || Ok(())).unwrap().unwrap();
+        assert_eq!(parsed.version.to_string(), "3.11.9");
+    }
+
+    #[test]
+    fn read_text_still_enforces_256_kib_limit() {
+        let scratch = Scratch::new("general-too-large");
+        let file = scratch.0.join("pyvenv.cfg");
+        let oversized = vec![b'a'; (MAX_SOURCE_BYTES as usize) + 1];
+        fs::write(&file, oversized).unwrap();
+
+        assert!(matches!(
+            read_text(&file, Some(&scratch.0)),
+            Err(Failure::LimitExceeded)
+        ));
     }
 }
