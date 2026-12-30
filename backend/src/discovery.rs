@@ -232,13 +232,21 @@ impl Snapshot<'_> {
         if !metadata::has_safe_executable(&home, self.workspace.as_deref())? {
             return Ok(());
         }
-        let Some(Metadata {
+        let Metadata {
             version,
             input,
             virtual_environment,
-        }) = metadata::version(&home, candidate, source, || self.step())?
-        else {
-            return Ok(());
+        } = match metadata::version(&home, candidate, source, || self.step()) {
+            Ok(Some(metadata)) => metadata,
+            Ok(None) => return Ok(()),
+            Err(Failure::Cancelled) => return Err(Failure::Cancelled),
+            Err(Failure::LimitExceeded) if self.scan_entries > MAX_SCAN_ENTRIES => {
+                return Err(Failure::LimitExceeded);
+            }
+            // One broken or oversized candidate record must not abort discovery
+            // of the remaining healthy Python installations on the machine.
+            Err(Failure::LimitExceeded | Failure::ProviderUnavailable) => return Ok(()),
+            Err(other) => return Err(other),
         };
         // A directory watch covers manager additions/removals. The version
         // source is observed separately when it can change in place.
@@ -345,4 +353,83 @@ fn pipenv_root(home: Option<&Path>) -> Option<PathBuf> {
             })
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "python-support-discovery-{name}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(dunce::canonicalize(path).unwrap())
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_conda_env(home: &Path, record_name: &str, record_body: &[u8]) {
+        let exe = if cfg!(windows) {
+            home.join("python.exe")
+        } else {
+            home.join("bin/python3")
+        };
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, if cfg!(windows) { "MZ" } else { "#!/bin/sh\n" }).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let meta = home.join("conda-meta");
+        fs::create_dir_all(&meta).unwrap();
+        fs::write(meta.join(record_name), record_body).unwrap();
+    }
+
+    #[test]
+    fn broken_or_oversized_conda_env_does_not_abort_discovery_of_healthy_envs() {
+        let scratch = Scratch::new("conda-isolation");
+        let envs = scratch.0.join("envs");
+        let corrupt = envs.join("corrupt");
+        let oversized = envs.join("oversized");
+        let healthy = envs.join("healthy");
+
+        write_conda_env(&corrupt, "python-3.10.0-h000.json", b"{not valid json");
+        write_conda_env(
+            &oversized,
+            "python-3.11.0-h000.json",
+            &vec![b' '; 4 * 1024 * 1024 + 1],
+        );
+        let padding = "x".repeat(400 * 1024);
+        let large_valid =
+            format!(r#"{{"name":"python","version":"3.9.23","files":["{padding}"]}}"#);
+        write_conda_env(&healthy, "python-3.9.23-h000.json", large_valid.as_bytes());
+
+        let cancelled = Cancellation::new();
+        let mut snapshot = Snapshot {
+            cancelled: &cancelled,
+            workspace: None,
+            scan_entries: 0,
+            installations: BTreeMap::new(),
+            watch: BTreeSet::new(),
+            statements: Vec::new(),
+        };
+        snapshot.scan(&envs, Source::Conda).unwrap();
+
+        assert_eq!(snapshot.installations.len(), 1);
+        let found = snapshot.installations.values().next().unwrap();
+        assert_eq!(found.version.to_string(), "3.9.23");
+    }
 }
