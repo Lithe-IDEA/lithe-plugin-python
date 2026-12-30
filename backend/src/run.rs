@@ -7,6 +7,7 @@ use lithe_plugin_sdk::{
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -15,6 +16,17 @@ const COLLECT: &str = "python.collectActions";
 const INVOKE: &str = "python.runAction";
 const RERUN: &str = "python.rerun";
 const SETTING_ADD_CONTENT_ROOT: &str = "addContentRootToPythonPath";
+const BUILD_SYSTEM_ID: &str = "python";
+const RUN_CONFIG_TYPE: &str = "python";
+const ENSURE_CONFIGURATION: &str = "lithe/host/run/ensureConfiguration";
+const PYTHON_BUILD_MARKERS: [&str; 6] = [
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "requirements.txt",
+    "environment.yml",
+    "environment.yaml",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SettingEntry {
@@ -119,6 +131,40 @@ fn workspace_root(host: &lithe_plugin_sdk::Host, reference: &WorkspaceContext) -
         .map(ToOwned::to_owned)
 }
 
+fn has_python_build_marker(root: &str) -> bool {
+    let dir = Path::new(root);
+    PYTHON_BUILD_MARKERS
+        .iter()
+        .any(|marker| dir.join(marker).is_file())
+}
+
+fn script_configuration_name(path: &str) -> String {
+    path.rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
+        .chars()
+        .take(128)
+        .collect()
+}
+
+fn ensure_script_params(path: &str, add_content_root: bool) -> Value {
+    json!({
+        "buildSystemID": BUILD_SYSTEM_ID,
+        "type": RUN_CONFIG_TYPE,
+        "name": script_configuration_name(path),
+        "cwd": ".",
+        "values": {
+            "targetKind": "script",
+            "script": path,
+            "addContentRootToPythonPath": add_content_root,
+        },
+        "matchFields": ["targetKind", "script"],
+        "select": true,
+        "start": "run",
+    })
+}
+
 impl Runs {
     fn record_settings(&self, context_id: &str, generation: u64, payload: &Value) {
         let (revision, enabled) = parse_add_content_root(payload);
@@ -166,19 +212,15 @@ impl Runs {
         true
     }
 
-    fn run_environment(
-        &self,
-        host: &lithe_plugin_sdk::Host,
-        reference: &WorkspaceContext,
-    ) -> Value {
-        if !self.add_content_root_enabled(host, reference) {
+    fn run_environment_for(root: Option<&str>, add_content_root: bool) -> Value {
+        if !add_content_root {
             return Value::Object(Map::new());
         }
-        let Some(root) = workspace_root(host, reference) else {
+        let Some(root) = root else {
             return Value::Object(Map::new());
         };
         let existing = std::env::var("PYTHONPATH").ok();
-        let merged = merge_pythonpath(&root, existing.as_deref());
+        let merged = merge_pythonpath(root, existing.as_deref());
         let mut env = Map::new();
         env.insert("PYTHONPATH".to_owned(), Value::String(merged));
         Value::Object(env)
@@ -208,7 +250,22 @@ impl Runs {
             .ok_or_else(invalid)?;
         host.request("lithe/host/documents/save", json!({"context": reference.to_value(), "documentID": params["documentID"], "expectedVersion": params["expectedVersion"]}))?;
         context.check_cancelled()?;
-        let environment = self.run_environment(host, reference);
+        let root = workspace_root(host, reference);
+        let add_content_root = self.add_content_root_enabled(host, reference);
+        if target.kind == "script"
+            && root.as_deref().is_some_and(has_python_build_marker)
+            && host.supports(ENSURE_CONFIGURATION).unwrap_or(false)
+        {
+            match host
+                .run()
+                .ensure_configuration(reference, ensure_script_params(path, add_content_root))
+            {
+                Ok(result) => return Ok(result),
+                Err(error) if error.code() == "plugin.host.unavailable" => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let environment = Self::run_environment_for(root.as_deref(), add_content_root);
         Ok(host.request("lithe/host/run/start", json!({"context": reference.to_value(), "label": target.name.chars().take(256).collect::<String>(),
             "process": {"executable": {"kind": "tool", "tool": "python"}, "arguments": run_targets::arguments(path, &target),
                 "workingDirectory": ".", "environment": environment}, "rerun": {"function": RERUN, "data": data}}))?)
@@ -465,5 +522,34 @@ mod tests {
         // An older generation cannot overwrite a newer generation.
         assert!(!update_setting_cache(&mut cache, "ctx-1", 1, 99, true));
         assert!(!cache["ctx-1"].add_content_root);
+    }
+
+    #[test]
+    fn ensure_script_params_and_build_marker_detection_match_contract() {
+        let params = ensure_script_params("nested/app/run_root.py", true);
+        assert_eq!(params["buildSystemID"], "python");
+        assert_eq!(params["type"], "python");
+        assert_eq!(params["name"], "run_root.py");
+        assert_eq!(params["cwd"], ".");
+        assert_eq!(params["select"], true);
+        assert_eq!(params["start"], "run");
+        assert_eq!(params["matchFields"], json!(["targetKind", "script"]));
+        assert_eq!(
+            params["values"],
+            json!({
+                "targetKind": "script",
+                "script": "nested/app/run_root.py",
+                "addContentRootToPythonPath": true,
+            })
+        );
+
+        let tmp =
+            std::env::temp_dir().join(format!("lithe-run-build-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(!has_python_build_marker(tmp.to_str().unwrap()));
+        std::fs::write(tmp.join("pyproject.toml"), "[project]\nname = 'demo'\n").unwrap();
+        assert!(has_python_build_marker(tmp.to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

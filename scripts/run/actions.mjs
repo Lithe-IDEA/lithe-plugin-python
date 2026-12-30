@@ -26,9 +26,9 @@ write(relative,source);write('scripts/helper.py','def message():\n    return "SC
 const digest=createHash('sha256').update(readFileSync(backend)).digest('hex');
 let snapshot,saveFailure=false,operation=0,registered,settingsRevision=1,addContentRoot=true;
 const registration=new Promise(resolve=>{registered=resolve;});
-const launches=[],events=[],results=[];
+const launches=[],ensured=[],events=[],results=[];
 const client=new Client(backend,[],{cwd:repository,windowsHide:true,hostRequests:{
- 'lithe/host/getCapabilities':()=>({services:{editor:{methods:['lithe/host/editor/registerActions']},run:{methods:['lithe/host/run/start']},settings:{methods:['lithe/host/settings/watch']}}}),
+ 'lithe/host/getCapabilities':()=>({services:{editor:{methods:['lithe/host/editor/registerActions']},run:{methods:['lithe/host/run/start','lithe/host/run/ensureConfiguration']},settings:{methods:['lithe/host/settings/watch']}}}),
  'lithe/host/workspace/listContexts':()=>({contexts:[context]}),
  'lithe/host/workspace/getContext':()=>context,
  'lithe/host/settings/watch':()=>({revision:settingsRevision,values:{addContentRootToPythonPath:addContentRoot}}),
@@ -38,6 +38,7 @@ const client=new Client(backend,[],{cwd:repository,windowsHide:true,hostRequests
  'lithe/host/documents/list':()=>({documents:[snapshot.document]}),
  'lithe/host/documents/save':()=>{events.push('save');if(saveFailure)throw Error('test save refused');write(snapshot.document.path,snapshot.text);return {document:snapshot.document};},
  'lithe/host/run/start':params=>{events.push('start');launches.push(params);return {runID:`run-${launches.length}`};},
+ 'lithe/host/run/ensureConfiguration':params=>{events.push('ensureConfiguration');ensured.push(params);return {configurationID:`user:python-${ensured.length}`,created:ensured.length===1};},
 }});
 function invoke(functionID,params){return client.request('lithe/function/invoke',{context:reference,operationID:`run-${++operation}`,functionID,params},15000);}
 function document(path,text,version=1){snapshot={document:{documentID:'document',version,path},text};}
@@ -69,6 +70,25 @@ try{
   client.notify('lithe/host/settings/didChange',{context:reference,revision:settingsRevision,values:{addContentRootToPythonPath:true}});
   await click(rootAction);
   assert.equal(launches.at(-1).process.environment.PYTHONPATH.split(process.platform==='win32'?';':':')[0],root);
+ });
+ await check('Python project scripts delegate to lithe/host/run/ensureConfiguration with live setting value',async()=>{
+  write('pyproject.toml','[project]\nname = "run-actions-demo"\nversion = "0.1.0"\n');
+  try{
+   events.length=0;ensured.length=0;
+   await click(rootAction);
+   assert.deepEqual(events,['save','ensureConfiguration']);
+   assert.deepEqual(ensured.at(-1),{
+    context:reference,buildSystemID:'python',type:'python',name:'run_root.py',cwd:'.',
+    values:{targetKind:'script',script:rootPkgScript,addContentRootToPythonPath:true},
+    matchFields:['targetKind','script'],select:true,start:'run',
+   });
+   addContentRoot=false;settingsRevision+=1;
+   client.notify('lithe/host/settings/didChange',{context:reference,revision:settingsRevision,values:{addContentRootToPythonPath:false}});
+   await click(rootAction);
+   assert.equal(ensured.at(-1).values.addContentRootToPythonPath,false);
+   addContentRoot=true;settingsRevision+=1;
+   client.notify('lithe/host/settings/didChange',{context:reference,revision:settingsRevision,values:{addContentRootToPythonPath:true}});
+  }finally{rmSync(join(root,'pyproject.toml'),{force:true});}
  });
  document(testRelative,testSource);const actions=(await invoke('python.collectActions',snapshot)).actions;
  const selected=actions.find(value=>value.title==='test_selected');assert.ok(selected);assert.ok(actions.find(value=>value.icon==='run-all'));

@@ -21,6 +21,10 @@
           "interpreterOptions": {
             "title": "解释器选项",
             "description": "放在脚本或模块之前的 Python 选项。"
+          },
+          "addContentRootToPythonPath": {
+            "title": "将项目根目录加入 PYTHONPATH",
+            "description": "运行脚本或模块前自动将项目根目录前置加入 PYTHONPATH 与 sys.path。"
           }
         }
       }

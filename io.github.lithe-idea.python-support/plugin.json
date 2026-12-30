@@ -631,9 +631,26 @@
               "description": "Options passed to Python before the script or module.",
               "kind": "arguments",
               "placeholder": "-X dev"
+            },
+            {
+              "id": "addContentRootToPythonPath",
+              "title": "Add project root to PYTHONPATH",
+              "description": "Prepend the project root directory to PYTHONPATH and sys.path before running the script or module.",
+              "kind": "checkbox",
+              "default": true,
+              "arguments": ["--add-content-root"]
             }
           ],
-          "arguments": ["${field:interpreterOptions}", "${field:script}", "${field:module}", "${userArguments}"]
+          "arguments": [
+            "${field:interpreterOptions}",
+            "-c",
+            "@python-run-config-runner@",
+            "${field:addContentRootToPythonPath}",
+            "--",
+            "${field:script}",
+            "${field:module}",
+            "${userArguments}"
+          ]
         }
       ],
       "dependencies": {

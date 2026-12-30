@@ -319,6 +319,62 @@ try {
   const dependencyArguments = (outputFile) => dependencyCommand.arguments.map((arg) =>
     arg.replace("${pluginDir}", unpackedPluginDir).replace("${outputFile}", outputFile));
 
+  await check("run_config_runner.py enforces addContentRootToPythonPath for scripts and modules", () => {
+    const runner = readFileSync(join(ROOT, "scripts", "package", "run_config_runner.py"), "utf8");
+    const dir = join(scratch, "run-config-runner-case");
+    mkdirSync(join(dir, "root_pkg"), { recursive: true });
+    mkdirSync(join(dir, "nested", "app"), { recursive: true });
+    writeFileSync(join(dir, "root_pkg", "__init__.py"), "");
+    writeFileSync(join(dir, "root_pkg", "greet.py"), 'VALUE = "RUNNER_ROOT_OK"\n');
+    const nested = join(dir, "nested", "app", "entry.py");
+    writeFileSync(
+      nested,
+      [
+        "import os, sys",
+        "try:",
+        "    from root_pkg.greet import VALUE",
+        "    print(VALUE)",
+        "except ModuleNotFoundError:",
+        '    print("RUNNER_ROOT_MISSING")',
+        'print("DEV=" + str(sys.flags.dev_mode))',
+        'print("ARGV=" + repr(sys.argv[1:]))',
+        'print("PP=" + os.environ.get("PYTHONPATH", ""))',
+      ].join("\n") + "\n",
+    );
+    writeFileSync(
+      join(dir, "mod_demo.py"),
+      'import os, sys\nprint("MOD_OK", repr(sys.argv[1:]), os.environ.get("PYTHONPATH", ""))\n',
+    );
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.PYTHONPATH;
+
+    const enabledOut = run(
+      pythonCmd,
+      ["-X", "dev", "-c", runner, "--add-content-root", "--", nested, "two words", "plain"],
+      { cwd: dir, env: cleanEnv },
+    );
+    assert.match(enabledOut, /RUNNER_ROOT_OK/);
+    assert.match(enabledOut, /DEV=True/);
+    assert.match(enabledOut, /ARGV=\['two words', 'plain'\]/);
+    const ppLine = enabledOut.split(/\r?\n/).find((line) => line.startsWith("PP=")) ?? "";
+    assert.equal(realpathSync.native(ppLine.slice(3)), realpathSync.native(dir));
+
+    const disabledOut = run(
+      pythonCmd,
+      ["-c", runner, "--", nested, "only-arg"],
+      { cwd: dir, env: cleanEnv },
+    );
+    assert.match(disabledOut, /RUNNER_ROOT_MISSING/);
+    assert.match(disabledOut, /PP=$/m);
+
+    const modOut = run(
+      pythonCmd,
+      ["-c", runner, "--add-content-root", "--", "-m", "mod_demo", "alpha"],
+      { cwd: dir, env: cleanEnv },
+    );
+    assert.match(modOut, /MOD_OK \['alpha'\]/);
+  });
+
   await check("Conda task selects the existing environment file and passes through arguments", () => {
     const task = pluginManifest.buildSystems.find(({ id }) => id === "conda").tasks[0];
     const [isolated, noBytecode, noSite, execute, script] = task.arguments;
@@ -551,6 +607,17 @@ for files, selected in [((), "environment.yml"), (("environment.yaml",), "enviro
       assert.equal(pyBuild.provider.executesProjectCode, true);
       assert.equal(pyBuild.provider.mayUseNetwork, false);
       assert.deepEqual(pyBuild.model, { source: "provider" });
+      const pyRunType = pyBuild.runConfigurationTypes.find(({ id }) => id === "python");
+      assert.ok(pyRunType, "Expected python run configuration type");
+      assert.ok(
+        pyRunType.fields.some((f) => f.id === "addContentRootToPythonPath" && f.kind === "checkbox" && f.default === true),
+        "python run configuration type must declare addContentRootToPythonPath checkbox defaulting to true",
+      );
+      assert.equal(
+        pyRunType.arguments.includes("@python-run-config-runner@"),
+        false,
+        "manifestForPlatform must embed run_config_runner.py into python runConfigurationTypes",
+      );
       assert.deepEqual(pyBuild.run.find(({ id }) => id === "main"), {
         id: "main", source: "provider", entrypoints: true,
       });
