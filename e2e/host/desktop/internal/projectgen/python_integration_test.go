@@ -75,7 +75,7 @@ func TestPythonPluginGeneratorCreatesProjectAndVirtualenv(t *testing.T) {
 	kernel := core.NewClient()
 	catalog, err := kernel.ProjectGeneratorCatalogOf(ctx, []core.ProjectGeneratorPlugin{
 		{Manifest: manifest, Enabled: true},
-	})
+	}, "en")
 	if err != nil {
 		t.Fatal(err)
 	}

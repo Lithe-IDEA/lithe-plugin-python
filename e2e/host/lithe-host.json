@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/1lck/Lithe-IDEA.git",
-  "revision": "26b691995b6f2898baa2243b1692512f456b7304",
+  "revision": "1ac24487b9d0e56a1fccca48647c5f3934bb8c55",
   "packages": {
     "./internal/projectgen": "^TestPythonPlugin",
     "./internal/settingswindow": "^TestPythonPluginSettingsPreview$",

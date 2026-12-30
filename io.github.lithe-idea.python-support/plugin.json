@@ -39,6 +39,7 @@
     "documents.save",
     "editor.actions",
     "run.start",
+    "settings.watch",
     "workspace.metadata"
   ],
   "activationEvents": [
@@ -547,7 +548,10 @@
           "runtimeArguments": ["-I", "-B"],
           "entry": "scripts/build_provider.py"
         },
-        "initializationOptions": { "pythonExecutable": "${setting:pythonExecutable}" },
+        "initializationOptions": {
+          "pythonExecutable": "${setting:pythonExecutable}",
+          "addContentRootToPythonPath": "${setting:addContentRootToPythonPath}"
+        },
         "executesProjectCode": true,
         "mayUseNetwork": false
       },
@@ -971,7 +975,11 @@
             "runtimeArguments": ["-I", "-B"],
             "entry": "scripts/debugpy_adapter.py"
           },
-          "arguments": ["--log-dir", "${logDir}"]
+          "arguments": [
+            "--log-dir",
+            "${logDir}",
+            "--add-content-root-to-pythonpath=${setting:addContentRootToPythonPath}"
+          ]
         },
         "transport": "stdio"
       },

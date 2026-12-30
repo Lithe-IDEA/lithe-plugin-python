@@ -24,13 +24,14 @@ const testSource='def test_selected():\n    print("SELECTED_OK")\n    assert 2 +
 function write(path,text){const full=join(root,path);mkdirSync(dirname(full),{recursive:true});writeFileSync(full,text);}
 write(relative,source);write('scripts/helper.py','def message():\n    return "SCRIPT_OK"\n');write(testRelative,testSource);
 const digest=createHash('sha256').update(readFileSync(backend)).digest('hex');
-let snapshot,saveFailure=false,operation=0,registered;
+let snapshot,saveFailure=false,operation=0,registered,settingsRevision=1,addContentRoot=true;
 const registration=new Promise(resolve=>{registered=resolve;});
 const launches=[],events=[],results=[];
 const client=new Client(backend,[],{cwd:repository,windowsHide:true,hostRequests:{
- 'lithe/host/getCapabilities':()=>({services:{editor:{methods:['lithe/host/editor/registerActions']},run:{methods:['lithe/host/run/start']}}}),
+ 'lithe/host/getCapabilities':()=>({services:{editor:{methods:['lithe/host/editor/registerActions']},run:{methods:['lithe/host/run/start']},settings:{methods:['lithe/host/settings/watch']}}}),
  'lithe/host/workspace/listContexts':()=>({contexts:[context]}),
  'lithe/host/workspace/getContext':()=>context,
+ 'lithe/host/settings/watch':()=>({revision:settingsRevision,values:{addContentRootToPythonPath:addContentRoot}}),
  'lithe/host/editor/registerActions':params=>{registered(params);return {subscriptionID:`actions-${++operation}`};},
  'lithe/host/subscriptions/dispose':()=>({}),
  'lithe/host/documents/getSnapshot':()=>snapshot,
@@ -59,10 +60,15 @@ try{
   assert.equal(launches.at(-1).process.environment.PYTHONPATH.split(process.platform==='win32'?';':':')[0],root);
   assert.match(execute(launches.at(-1)),/ROOT_PKG_OK/);
  });
- await check('disabling addContentRootToPythonPath omits PYTHONPATH',async()=>{
-  write('.lithe/plugin-settings.json',JSON.stringify({'io.github.lithe-idea.python-support':{addContentRootToPythonPath:false}}));
-  try{await click(rootAction);assert.deepEqual(launches.at(-1).process.environment,{});}
-  finally{rmSync(join(root,'.lithe'),{recursive:true,force:true});}
+ await check('disabling addContentRootToPythonPath via settings/didChange omits PYTHONPATH',async()=>{
+  addContentRoot=false;settingsRevision+=1;
+  client.notify('lithe/host/settings/didChange',{context:reference,revision:settingsRevision,values:{addContentRootToPythonPath:false}});
+  await click(rootAction);
+  assert.deepEqual(launches.at(-1).process.environment,{});
+  addContentRoot=true;settingsRevision+=1;
+  client.notify('lithe/host/settings/didChange',{context:reference,revision:settingsRevision,values:{addContentRootToPythonPath:true}});
+  await click(rootAction);
+  assert.equal(launches.at(-1).process.environment.PYTHONPATH.split(process.platform==='win32'?';':':')[0],root);
  });
  document(testRelative,testSource);const actions=(await invoke('python.collectActions',snapshot)).actions;
  const selected=actions.find(value=>value.title==='test_selected');assert.ok(selected);assert.ok(actions.find(value=>value.icon==='run-all'));
