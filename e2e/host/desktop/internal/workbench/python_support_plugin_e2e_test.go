@@ -740,9 +740,9 @@ func TestPythonSupportPluginContractPlansInstallAndImmutability(t *testing.T) {
 		WorkingDirectory:        workspace,
 	}
 	trustProjectCode(&providerRequest)
-	providerClient, err := buildprovider.Start(ctx, service.Backend, providerRequest)
+	providerClient, err := buildprovider.Launch(ctx, service.Backend, providerRequest)
 	if err != nil {
-		t.Fatalf("buildprovider.Start(python): %v", err)
+		t.Fatalf("buildprovider.Launch(python): %v", err)
 	}
 	defer func() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -816,7 +816,7 @@ func TestPythonSupportPluginContractPlansInstallAndImmutability(t *testing.T) {
 	workbench := &App{kernel: kernel, plugins: service, store: appStore, text: i18n.For(i18n.English)}
 	discoveryOperation := core.NewOperation()
 	discoveryCtx := core.WithOrigin(ctx, core.Origin{Operation: discoveryOperation})
-	decodedDiscovery, err := workbench.buildTestDiscovery(discoveryCtx, buildProject, instance, kernel, false)
+	decodedDiscovery, err := workbench.buildTestDiscovery(discoveryCtx, buildProject, instance, kernel, kernel, workbench.text.Build, false)
 	if err != nil {
 		t.Fatalf("workbench command discovery: %v", err)
 	}

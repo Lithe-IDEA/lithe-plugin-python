@@ -24,19 +24,21 @@ const testSource='def test_selected():\n    print("SELECTED_OK")\n    assert 2 +
 function write(path,text){const full=join(root,path);mkdirSync(dirname(full),{recursive:true});writeFileSync(full,text);}
 write(relative,source);write('scripts/helper.py','def message():\n    return "SCRIPT_OK"\n');write(testRelative,testSource);
 const digest=createHash('sha256').update(readFileSync(backend)).digest('hex');
-let snapshot,saveFailure=false,operation=0,registered;
+let snapshot,saveFailure=false,operation=0,registered,settingsRevision=1,addContentRoot=true;
 const registration=new Promise(resolve=>{registered=resolve;});
-const launches=[],events=[],results=[];
+const launches=[],ensured=[],events=[],results=[];
 const client=new Client(backend,[],{cwd:repository,windowsHide:true,hostRequests:{
- 'lithe/host/getCapabilities':()=>({services:{editor:{methods:['lithe/host/editor/registerActions']},run:{methods:['lithe/host/run/start']}}}),
+ 'lithe/host/getCapabilities':()=>({services:{editor:{methods:['lithe/host/editor/registerActions']},run:{methods:['lithe/host/run/start','lithe/host/run/ensureConfiguration']},settings:{methods:['lithe/host/settings/watch']}}}),
  'lithe/host/workspace/listContexts':()=>({contexts:[context]}),
  'lithe/host/workspace/getContext':()=>context,
+ 'lithe/host/settings/watch':()=>({revision:settingsRevision,values:{addContentRootToPythonPath:addContentRoot}}),
  'lithe/host/editor/registerActions':params=>{registered(params);return {subscriptionID:`actions-${++operation}`};},
  'lithe/host/subscriptions/dispose':()=>({}),
  'lithe/host/documents/getSnapshot':()=>snapshot,
  'lithe/host/documents/list':()=>({documents:[snapshot.document]}),
  'lithe/host/documents/save':()=>{events.push('save');if(saveFailure)throw Error('test save refused');write(snapshot.document.path,snapshot.text);return {document:snapshot.document};},
  'lithe/host/run/start':params=>{events.push('start');launches.push(params);return {runID:`run-${launches.length}`};},
+ 'lithe/host/run/ensureConfiguration':params=>{events.push('ensureConfiguration');ensured.push(params);return {configurationID:`user:python-${ensured.length}`,created:ensured.length===1};},
 }});
 function invoke(functionID,params){return client.request('lithe/function/invoke',{context:reference,operationID:`run-${++operation}`,functionID,params},15000);}
 function document(path,text,version=1){snapshot={document:{documentID:'document',version,path},text};}
@@ -49,6 +51,45 @@ try{
  document(relative,source);
  const main=(await invoke('python.collectActions',snapshot)).actions[0];assert.equal(main.icon,'run');
  await check('plain current file runs without a main guard and imports its sibling',async()=>{events.length=0;await click(main);assert.deepEqual(events,['save','start']);assert.deepEqual(launches.at(-1).process.arguments,[`./${relative}`]);assert.match(execute(launches.at(-1)),/SCRIPT_OK/);});
+ const rootPkgScript='nested/app/run_root.py';
+ write('root_pkg/__init__.py','');write('root_pkg/greet.py','VALUE = "ROOT_PKG_OK"\n');
+ write(rootPkgScript,'from root_pkg.greet import VALUE\nprint(VALUE)\n');
+ document(rootPkgScript,'from root_pkg.greet import VALUE\nprint(VALUE)\n');
+ const rootAction=(await invoke('python.collectActions',snapshot)).actions[0];
+ await check('nested script imports top-level package via PYTHONPATH by default',async()=>{
+  events.length=0;await click(rootAction);
+  assert.equal(launches.at(-1).process.environment.PYTHONPATH.split(process.platform==='win32'?';':':')[0],root);
+  assert.match(execute(launches.at(-1)),/ROOT_PKG_OK/);
+ });
+ await check('disabling addContentRootToPythonPath via settings/didChange omits PYTHONPATH',async()=>{
+  addContentRoot=false;settingsRevision+=1;
+  client.notify('lithe/host/settings/didChange',{context:reference,revision:settingsRevision,values:{addContentRootToPythonPath:false}});
+  await click(rootAction);
+  assert.deepEqual(launches.at(-1).process.environment,{});
+  addContentRoot=true;settingsRevision+=1;
+  client.notify('lithe/host/settings/didChange',{context:reference,revision:settingsRevision,values:{addContentRootToPythonPath:true}});
+  await click(rootAction);
+  assert.equal(launches.at(-1).process.environment.PYTHONPATH.split(process.platform==='win32'?';':':')[0],root);
+ });
+ await check('Python project scripts delegate to lithe/host/run/ensureConfiguration with live setting value',async()=>{
+  write('pyproject.toml','[project]\nname = "run-actions-demo"\nversion = "0.1.0"\n');
+  try{
+   events.length=0;ensured.length=0;
+   await click(rootAction);
+   assert.deepEqual(events,['save','ensureConfiguration']);
+   assert.deepEqual(ensured.at(-1),{
+    context:reference,buildSystemID:'python',type:'python',name:'run_root.py',cwd:'.',
+    values:{targetKind:'script',script:rootPkgScript,addContentRootToPythonPath:true},
+    matchFields:['targetKind','script'],select:true,start:'run',
+   });
+   addContentRoot=false;settingsRevision+=1;
+   client.notify('lithe/host/settings/didChange',{context:reference,revision:settingsRevision,values:{addContentRootToPythonPath:false}});
+   await click(rootAction);
+   assert.equal(ensured.at(-1).values.addContentRootToPythonPath,false);
+   addContentRoot=true;settingsRevision+=1;
+   client.notify('lithe/host/settings/didChange',{context:reference,revision:settingsRevision,values:{addContentRootToPythonPath:true}});
+  }finally{rmSync(join(root,'pyproject.toml'),{force:true});}
+ });
  document(testRelative,testSource);const actions=(await invoke('python.collectActions',snapshot)).actions;
  const selected=actions.find(value=>value.title==='test_selected');assert.ok(selected);assert.ok(actions.find(value=>value.icon==='run-all'));
  await check('one pytest function excludes a failing sibling',async()=>{await click(selected);const output=execute(launches.at(-1));assert.match(output,/1 passed/);assert.doesNotMatch(output,/SIBLING_MUST_NOT_RUN/);});

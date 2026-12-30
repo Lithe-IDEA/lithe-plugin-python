@@ -32,6 +32,35 @@ from run_entrypoint import run_message  # noqa: E402
 _JUNIT_REPORT_REL = ".pytest_cache/lithe-junit.xml"
 _ENTRYPOINT_LAUNCHER = str(Path(_SCRIPTS_DIR) / "run_entrypoint.py")
 
+
+def _find_env_key(environment: dict[str, str], target: str) -> str:
+    if os.name == "nt":
+        upper = target.upper()
+        for existing_key in environment:
+            if existing_key.upper() == upper:
+                return existing_key
+    return target
+
+
+def _prepend_pythonpath(
+    environment: dict[str, str],
+    root_dir: Path,
+    *,
+    inherit_os_env: bool = True,
+) -> None:
+    root_str = str(root_dir)
+    if not root_str or "\x00" in root_str:
+        return
+    key = _find_env_key(environment, "PYTHONPATH")
+    existing = environment.get(key)
+    if existing is None and inherit_os_env:
+        existing = os.environ.get("PYTHONPATH", "")
+    parts = [root_str]
+    for entry in (existing or "").split(os.pathsep):
+        if entry and entry not in parts:
+            parts.append(entry)
+    environment[key] = os.pathsep.join(parts)
+
 def file_uri_to_path(uri: str) -> Optional[Path]:
     parsed = urlparse(uri)
     if parsed.scheme != "file":
@@ -185,13 +214,17 @@ def create_build_provider_server() -> JsonRpcServer:
     degraded_model_roots: set[str] = set()
     state_lock = threading.Lock()
     configured_interpreter = False
+    add_content_root = True
     locale = ""
 
     def _on_init(params: dict[str, Any]) -> None:
-        nonlocal configured_interpreter, locale
+        nonlocal configured_interpreter, add_content_root, locale
         initialization = params.get("initializationOptions")
         if isinstance(initialization, dict):
             configured_interpreter = bool(initialization.get("pythonExecutable"))
+            raw_add_root = initialization.get("addContentRootToPythonPath")
+            if isinstance(raw_add_root, bool):
+                add_content_root = raw_add_root
         if isinstance(params.get("locale"), str):
             locale = params["locale"]
         folders = params.get("workspaceFolders")
@@ -273,6 +306,8 @@ def create_build_provider_server() -> JsonRpcServer:
         ctx.raise_if_cancelled()
         _norm_root, instance_dir = _resolve_instance(params)
         python_exec, child_env = _resolve_runtime_and_env(params)
+        if add_content_root:
+            _prepend_pythonpath(child_env, instance_dir, inherit_os_env=False)
 
         project_param = params.get("project")
         run_cwd = instance_dir
@@ -413,6 +448,8 @@ def create_build_provider_server() -> JsonRpcServer:
 
         environment = dict(params.get("environment") or {})
         environment.update(launch.get("environment") or {})
+        if add_content_root:
+            _prepend_pythonpath(environment, instance_dir, inherit_os_env=True)
         if kind == "module":
             environment.setdefault("PYTHONIOENCODING", "utf-8")
         arguments = [

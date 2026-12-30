@@ -27,7 +27,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, normalize, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readZipEntries } from "./lib/archive.mjs";
 import { backendPath } from "./lib/backend.mjs";
@@ -319,6 +319,62 @@ try {
   const dependencyArguments = (outputFile) => dependencyCommand.arguments.map((arg) =>
     arg.replace("${pluginDir}", unpackedPluginDir).replace("${outputFile}", outputFile));
 
+  await check("run_config_runner.py enforces addContentRootToPythonPath for scripts and modules", () => {
+    const runner = readFileSync(join(ROOT, "scripts", "package", "run_config_runner.py"), "utf8");
+    const dir = join(scratch, "run-config-runner-case");
+    mkdirSync(join(dir, "root_pkg"), { recursive: true });
+    mkdirSync(join(dir, "nested", "app"), { recursive: true });
+    writeFileSync(join(dir, "root_pkg", "__init__.py"), "");
+    writeFileSync(join(dir, "root_pkg", "greet.py"), 'VALUE = "RUNNER_ROOT_OK"\n');
+    const nested = join(dir, "nested", "app", "entry.py");
+    writeFileSync(
+      nested,
+      [
+        "import os, sys",
+        "try:",
+        "    from root_pkg.greet import VALUE",
+        "    print(VALUE)",
+        "except ModuleNotFoundError:",
+        '    print("RUNNER_ROOT_MISSING")',
+        'print("DEV=" + str(sys.flags.dev_mode))',
+        'print("ARGV=" + repr(sys.argv[1:]))',
+        'print("PP=" + os.environ.get("PYTHONPATH", ""))',
+      ].join("\n") + "\n",
+    );
+    writeFileSync(
+      join(dir, "mod_demo.py"),
+      'import os, sys\nprint("MOD_OK", repr(sys.argv[1:]), os.environ.get("PYTHONPATH", ""))\n',
+    );
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.PYTHONPATH;
+
+    const enabledOut = run(
+      pythonCmd,
+      ["-X", "dev", "-c", runner, "--add-content-root", "--", nested, "two words", "plain"],
+      { cwd: dir, env: cleanEnv },
+    );
+    assert.match(enabledOut, /RUNNER_ROOT_OK/);
+    assert.match(enabledOut, /DEV=True/);
+    assert.match(enabledOut, /ARGV=\['two words', 'plain'\]/);
+    const ppLine = enabledOut.split(/\r?\n/).find((line) => line.startsWith("PP=")) ?? "";
+    assert.equal(realpathSync.native(ppLine.slice(3)), realpathSync.native(dir));
+
+    const disabledOut = run(
+      pythonCmd,
+      ["-c", runner, "--", nested, "only-arg"],
+      { cwd: dir, env: cleanEnv },
+    );
+    assert.match(disabledOut, /RUNNER_ROOT_MISSING/);
+    assert.match(disabledOut, /PP=$/m);
+
+    const modOut = run(
+      pythonCmd,
+      ["-c", runner, "--add-content-root", "--", "-m", "mod_demo", "alpha"],
+      { cwd: dir, env: cleanEnv },
+    );
+    assert.match(modOut, /MOD_OK \['alpha'\]/);
+  });
+
   await check("Conda task selects the existing environment file and passes through arguments", () => {
     const task = pluginManifest.buildSystems.find(({ id }) => id === "conda").tasks[0];
     const [isolated, noBytecode, noSite, execute, script] = task.arguments;
@@ -497,6 +553,7 @@ for files, selected in [((), "environment.yml"), (("environment.yaml",), "enviro
         "process.build",
         "project.generate",
         "run.start",
+        "settings.watch",
         "toolchains.provide",
         "ui.contribute",
         "workspace.metadata",
@@ -543,9 +600,24 @@ for files, selected in [((), "environment.yml"), (("environment.yaml",), "enviro
       const pyBuild = variant.buildSystems[0];
       assert.equal(pyBuild.provider.launch.entry, "scripts/build_provider.py");
       assert.deepEqual(pyBuild.provider.launch.runtimeArguments, ["-I", "-B"]);
+      assert.deepEqual(pyBuild.provider.initializationOptions, {
+        pythonExecutable: "${setting:pythonExecutable}",
+        addContentRootToPythonPath: "${setting:addContentRootToPythonPath}",
+      });
       assert.equal(pyBuild.provider.executesProjectCode, true);
       assert.equal(pyBuild.provider.mayUseNetwork, false);
       assert.deepEqual(pyBuild.model, { source: "provider" });
+      const pyRunType = pyBuild.runConfigurationTypes.find(({ id }) => id === "python");
+      assert.ok(pyRunType, "Expected python run configuration type");
+      assert.ok(
+        pyRunType.fields.some((f) => f.id === "addContentRootToPythonPath" && f.kind === "checkbox" && f.default === true),
+        "python run configuration type must declare addContentRootToPythonPath checkbox defaulting to true",
+      );
+      assert.equal(
+        pyRunType.arguments.includes("@python-run-config-runner@"),
+        false,
+        "manifestForPlatform must embed run_config_runner.py into python runConfigurationTypes",
+      );
       assert.deepEqual(pyBuild.run.find(({ id }) => id === "main"), {
         id: "main", source: "provider", entrypoints: true,
       });
@@ -575,6 +647,12 @@ for files, selected in [((), "environment.yml"), (("environment.yaml",), "enviro
 
       const debugAdapter = variant.debugAdapters[0];
       assert.equal(debugAdapter.configurations.launch.arguments.env.PYTHONDONTWRITEBYTECODE, "1");
+      assert.ok(
+        debugAdapter.launch.process.arguments.includes(
+          "--add-content-root-to-pythonpath=${setting:addContentRootToPythonPath}",
+        ),
+        "debugpy adapter must receive addContentRootToPythonPath through host launch arguments",
+      );
     }
 
     // Verify 1-to-1 l10n coverage of settings and sections.
@@ -1837,11 +1915,73 @@ for files, selected in [((), "environment.yml"), (("environment.yaml",), "enviro
         entrypoint: epResp.result.entrypoints[0].entrypoint, runtimeArguments: ["-B"],
         arguments: ["argument with spaces"], environment: { LITHE_TEST_RUN_VALUE: "override" },
       });
+      const realWsDir = realpathSync(wsDir);
+      const expectedPythonPath = process.env.PYTHONPATH
+        ? [realWsDir, ...process.env.PYTHONPATH.split(delimiter).filter((p) => p && p !== realWsDir)].join(delimiter)
+        : realWsDir;
       assert.deepEqual(scriptLaunch.result, {
         executable: { kind: "toolchain", value: "python" },
-        arguments: ["-B", join(realpathSync(wsDir), "worker.py"), "option", "argument with spaces"],
-        workingDirectory: ".", environment: { LITHE_TEST_RUN_VALUE: "override" },
+        arguments: ["-B", join(realWsDir, "worker.py"), "option", "argument with spaces"],
+        workingDirectory: ".",
+        environment: { LITHE_TEST_RUN_VALUE: "override", PYTHONPATH: expectedPythonPath },
       });
+
+      // When the host passes addContentRootToPythonPath: false via initializationOptions,
+      // build_provider.py must not inject PYTHONPATH into prepareRun.
+      const disabledChild = spawn(pythonCmd, ["-I", "-B", buildProviderScript], {
+        cwd: wsDir,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      const disabledPeer = new FramedStdioPeer(disabledChild);
+      try {
+        disabledPeer.send({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            rootUri,
+            workspaceFolders: [{ uri: rootUri, name: "pytest-ws" }],
+            initializationOptions: { addContentRootToPythonPath: false },
+            capabilities: {
+              experimental: {
+                litheLogging: { versions: [0] },
+                litheBuild: { versions: [1, 0] },
+              },
+            },
+          },
+        });
+        await disabledPeer.waitFor((m) => m.id === 1 && "result" in m, "disabled build provider init");
+        disabledPeer.send({
+          jsonrpc: "2.0",
+          id: 76,
+          method: "lithe/build/prepareRun",
+          params: {
+            operationID: "op-prepare-run-76",
+            buildSystemID: "python",
+            root: ".",
+            run: "main",
+            project: epResp.result.entrypoints[0].project,
+            options: {},
+            optionArguments: ["option"],
+            userArguments: ["fallback"],
+            environment: { LITHE_TEST_RUN_VALUE: "default" },
+            launchOptions: {
+              entrypoint: epResp.result.entrypoints[0].entrypoint,
+              runtimeArguments: ["-B"],
+              arguments: ["argument with spaces"],
+              environment: { LITHE_TEST_RUN_VALUE: "override" },
+            },
+          },
+        });
+        const disabledLaunch = await disabledPeer.waitFor((m) => m.id === 76, "prepareRun with addContentRoot=false");
+        assert.deepEqual(disabledLaunch.result.environment, { LITHE_TEST_RUN_VALUE: "override" });
+        disabledPeer.send({ jsonrpc: "2.0", id: 99, method: "shutdown", params: null });
+        await disabledPeer.waitFor((m) => m.id === 99, "disabled build provider shutdown", 10_000);
+        disabledPeer.send({ jsonrpc: "2.0", method: "exit", params: null });
+      } finally {
+        await disabledPeer.closeAndKill();
+      }
 
       const moduleDir = join(wsDir, "src", "run_demo");
       mkdirSync(moduleDir, { recursive: true });
@@ -2149,85 +2289,134 @@ for files, selected in [((), "environment.yml"), (("environment.yaml",), "enviro
       version[0] > 3 || (version[0] === 3 && version[1] >= 10),
       `debugpy needs Python 3.10 or later, but ${pythonCmd} is ${version.join(".")}. Set PYTHON to a newer interpreter.`,
     );
-    const args = [
-      ...adapter.launch.process.launch.runtimeArguments,
-      entryScript,
-      ...adapter.launch.process.arguments.map((arg) => arg.replaceAll("${logDir}", logDir)),
-    ];
-
-    const child = spawn(venvPython, args, {
-      cwd: demoDir,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    const peer = new FramedStdioPeer(child);
-    try {
-      peer.send({
-        seq: 1,
-        type: "request",
-        command: "initialize",
-        arguments: {
-          adapterID: adapter.adapterID,
-          linesStartAt1: true,
-          columnsStartAt1: true,
-          pathFormat: "path",
-        },
-      });
-      const initResp = await peer.waitFor(
-        (m) => m.type === "response" && m.command === "initialize",
-        "debugpy initialize response",
-      );
-      assert.equal(initResp.success, true);
-
-      const launchArgs = {
-        ...structuredClone(adapter.configurations.launch.arguments),
-        program: join(demoDir, "main.py"),
+    const runDebugSession = async ({ program, addContentRoot, extraEnv = {} }) => {
+      const args = [
+        ...adapter.launch.process.launch.runtimeArguments,
+        entryScript,
+        ...adapter.launch.process.arguments.map((arg) =>
+          arg
+            .replaceAll("${logDir}", logDir)
+            .replaceAll("${setting:addContentRootToPythonPath}", String(addContentRoot)),
+        ),
+      ];
+      const child = spawn(venvPython, args, {
         cwd: demoDir,
-      };
-      peer.send({
-        seq: 2,
-        type: "request",
-        command: "launch",
-        arguments: launchArgs,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
       });
+      const peer = new FramedStdioPeer(child);
+      try {
+        peer.send({
+          seq: 1,
+          type: "request",
+          command: "initialize",
+          arguments: {
+            adapterID: adapter.adapterID,
+            linesStartAt1: true,
+            columnsStartAt1: true,
+            pathFormat: "path",
+          },
+        });
+        const initResp = await peer.waitFor(
+          (m) => m.type === "response" && m.command === "initialize",
+          "debugpy initialize response",
+        );
+        assert.equal(initResp.success, true);
 
-      await peer.waitFor((m) => m.type === "event" && m.event === "initialized", "debugpy initialized event");
-      peer.send({
-        seq: 3,
-        type: "request",
-        command: "configurationDone",
-        arguments: {},
-      });
+        const launchArgs = {
+          ...structuredClone(adapter.configurations.launch.arguments),
+          program,
+          cwd: demoDir,
+        };
+        launchArgs.env = { ...launchArgs.env, ...extraEnv };
+        peer.send({
+          seq: 2,
+          type: "request",
+          command: "launch",
+          arguments: launchArgs,
+        });
 
-      const launchResp = await peer.waitFor(
-        (m) => m.type === "response" && m.command === "launch",
-        "debugpy launch response",
-      );
-      assert.equal(launchResp.success, true, `debugpy launch failed: ${JSON.stringify(launchResp)}`);
+        await peer.waitFor((m) => m.type === "event" && m.event === "initialized", "debugpy initialized event");
+        peer.send({
+          seq: 3,
+          type: "request",
+          command: "configurationDone",
+          arguments: {},
+        });
 
-      let combinedStdout = "";
-      const deadline = Date.now() + 20_000;
-      while (Date.now() < deadline) {
-        const msg = await peer.waitFor(() => true, "debugpy session event", 15_000);
-        if (msg.type === "event" && msg.event === "output" && msg.body?.category === "stdout") {
-          combinedStdout += msg.body.output ?? "";
+        const launchResp = await peer.waitFor(
+          (m) => m.type === "response" && m.command === "launch",
+          "debugpy launch response",
+        );
+        assert.equal(launchResp.success, true, `debugpy launch failed: ${JSON.stringify(launchResp)}`);
+
+        let combinedStdout = "";
+        const deadline = Date.now() + 20_000;
+        while (Date.now() < deadline) {
+          const msg = await peer.waitFor(() => true, "debugpy session event", 15_000);
+          if (msg.type === "event" && msg.event === "output" && msg.body?.category === "stdout") {
+            combinedStdout += msg.body.output ?? "";
+          }
+          if (msg.type === "event" && msg.event === "terminated") {
+            break;
+          }
         }
-        if (msg.type === "event" && msg.event === "terminated") {
-          break;
-        }
+
+        peer.send({
+          seq: 4,
+          type: "request",
+          command: "disconnect",
+          arguments: { terminateDebuggee: true },
+        });
+        await peer.waitFor((m) => m.type === "response" && m.command === "disconnect", "debugpy disconnect response", 10_000);
+        return combinedStdout;
+      } finally {
+        await peer.closeAndKill();
       }
-      assert.match(combinedStdout, /Hello from Lithe Python Demo!/);
+    };
 
-      peer.send({
-        seq: 4,
-        type: "request",
-        command: "disconnect",
-        arguments: { terminateDebuggee: true },
-      });
-      await peer.waitFor((m) => m.type === "response" && m.command === "disconnect", "debugpy disconnect response", 10_000);
-    } finally {
-      await peer.closeAndKill();
-    }
+    const mainOutput = await runDebugSession({ program: join(demoDir, "main.py"), addContentRoot: true });
+    assert.match(mainOutput, /Hello from Lithe Python Demo!/);
+
+    mkdirSync(join(demoDir, "root_pkg"), { recursive: true });
+    mkdirSync(join(demoDir, "nested", "app"), { recursive: true });
+    writeFileSync(join(demoDir, "root_pkg", "__init__.py"), "");
+    writeFileSync(join(demoDir, "root_pkg", "greet.py"), 'VALUE = "DEBUG_ROOT_PKG_OK"\n');
+    const nestedDebugScript = join(demoDir, "nested", "app", "run_root.py");
+    writeFileSync(
+      nestedDebugScript,
+      [
+        "import os",
+        "try:",
+        "    from root_pkg.greet import VALUE",
+        "    print(VALUE)",
+        "except ModuleNotFoundError:",
+        '    print("DEBUG_ROOT_PKG_MISSING")',
+        'print("PYTHONPATH=" + os.environ.get("PYTHONPATH", ""))',
+      ].join("\n") + "\n",
+    );
+
+    const existingLib = join(scratch, "existing-python-lib");
+    const realDemoDir = realpathSync.native(demoDir);
+    const enabledDebugOutput = await runDebugSession({
+      program: nestedDebugScript,
+      addContentRoot: true,
+      extraEnv: { PYTHONPATH: existingLib },
+    });
+    assert.match(enabledDebugOutput, /DEBUG_ROOT_PKG_OK/);
+    const enabledLine = enabledDebugOutput.split(/\r?\n/).find((line) => line.startsWith("PYTHONPATH=")) ?? "";
+    const enabledParts = enabledLine.slice("PYTHONPATH=".length).split(delimiter);
+    assert.equal(realpathSync.native(enabledParts[0]), realDemoDir);
+    assert.ok(enabledParts.includes(existingLib), `Expected existing PYTHONPATH entry in ${enabledLine}`);
+
+    const disabledDebugOutput = await runDebugSession({
+      program: nestedDebugScript,
+      addContentRoot: false,
+      extraEnv: { PYTHONPATH: existingLib },
+    });
+    assert.match(disabledDebugOutput, /DEBUG_ROOT_PKG_MISSING/);
+    const disabledLine = disabledDebugOutput.split(/\r?\n/).find((line) => line.startsWith("PYTHONPATH=")) ?? "";
+    assert.equal(disabledLine.slice("PYTHONPATH=".length), existingLib);
 
     const logFiles = readdirSync(logDir);
     assert.ok(

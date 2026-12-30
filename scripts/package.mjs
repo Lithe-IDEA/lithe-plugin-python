@@ -57,12 +57,21 @@ export function manifestForPlatform(baseManifest, platform, lock) {
   const isWindows = platform.startsWith("windows-");
   clone.backend.launch.path = backendPath(platform);
 
-  // Task arguments have no plugin-directory variable. Keep the task body in
-  // a Python source file and embed it as an argv element during packaging.
+  // Task and run-configuration arguments have no plugin-directory variable. Keep
+  // tiny Python launchers in source files and embed them as argv elements during packaging.
   const conda = clone.buildSystems.find(({ id }) => id === "conda");
   const envUpdate = conda.tasks.find(({ id }) => id === "env-update");
   const condaProgram = readFileSync(join(ROOT, "scripts", "package", "conda_env_update.py"), "utf8");
   envUpdate.arguments = envUpdate.arguments.map((arg) => arg === "@conda-env-update@" ? condaProgram : arg);
+
+  const pythonBuild = clone.buildSystems.find(({ id }) => id === "python");
+  const pythonRunType = pythonBuild?.runConfigurationTypes?.find(({ id }) => id === "python");
+  if (pythonRunType) {
+    const runnerProgram = readFileSync(join(ROOT, "scripts", "package", "run_config_runner.py"), "utf8");
+    pythonRunType.arguments = pythonRunType.arguments.map((arg) =>
+      arg === "@python-run-config-runner@" ? runnerProgram : arg,
+    );
+  }
 
   for (const server of clone.languageServers ?? []) {
     if (server.languageID === "python" && server.launch?.kind === "packaged") {

@@ -21,6 +21,10 @@
           "interpreterOptions": {
             "title": "解释器选项",
             "description": "放在脚本或模块之前的 Python 选项。"
+          },
+          "addContentRootToPythonPath": {
+            "title": "将项目根目录加入 PYTHONPATH",
+            "description": "运行脚本或模块前自动将项目根目录前置加入 PYTHONPATH 与 sys.path。"
           }
         }
       }
@@ -30,6 +34,10 @@
     "pythonExecutable": {
       "title": "Python 解释器覆盖路径",
       "description": "构建、运行和 pytest 命令使用的 Python 解释器路径。留空时使用「工具链」页为项目解析出的解释器（.venv、venv、.conda、VIRTUAL_ENV、PATH，或发现的 conda、uv、pyenv 安装）。Pyrefly 分析和调试始终使用「工具链」页的解释器。"
+    },
+    "addContentRootToPythonPath": {
+      "title": "将项目根目录加入 PYTHONPATH",
+      "description": "通过编辑器右键运行、行号绿色箭头、「当前文件」、pytest 或调试器启动 Python 时，自动将项目根目录前置加入 PYTHONPATH。"
     },
     "typeCheckingMode": {
       "title": "类型检查模式",

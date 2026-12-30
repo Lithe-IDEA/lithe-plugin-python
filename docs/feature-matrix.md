@@ -44,6 +44,7 @@
 | 能力 | macOS | Windows | 证据 |
 | --- | --- | --- | --- |
 | 当前文件入口、单函数/测试 gutter、保存与 rerun 校验、相对路径安全 | implemented / pending | implemented / pending | `backend/src/run.rs`、`backend/src/run_targets.rs`、`scripts/run/actions.mjs`、`docs/assets/current-file-runs/` |
+| 运行/调试自动将项目根目录加入 `PYTHONPATH` 与编辑器运行配置联动（`addContentRootToPythonPath` 设置开关 + 运行配置勾选框，经 `settings/watch`、`initializationOptions`、调试器启动参数与 `lithe/host/run/ensureConfiguration` 与宿主协同） | ✅ macOS ARM64 已验证（`cargo test`、`scripts/test.mjs`、`scripts/run/actions.mjs`、宿主 E2E `1ac24487b9`） | ⏳ pending（待 Windows CI 验证） | `io.github.lithe-idea.python-support/plugin.json`、`io.github.lithe-idea.python-support/l10n/zh-Hans.json`、`backend/src/run.rs`、`scripts/package/run_config_runner.py`、`io.github.lithe-idea.python-support/scripts/build_provider.py`、`io.github.lithe-idea.python-support/scripts/debugpy_adapter.py`、`scripts/test.mjs`、`scripts/run/actions.mjs`、`e2e/host/desktop/internal/workbench/python_current_file_run_e2e_test.go` |
 
 2026-11-30，本地开发包在原生 Windows 11 Pro x64 完成真实工具 action 回归和 Viva 无头截图。宿主固定 `4191c1553486247026c767ccd52b5cd9e8f38115`，Core 固定 `d426f018065c950754140295e857bc71b870139f`。已覆盖 main/脚本、精确单测试、保存失败、陈旧文档、声明移除、rerun 和含中文空格路径；没有把组件或无头测试记作完整原生窗口验收。macOS 原生窗口及其他架构仍待 CI/实机验证。
 

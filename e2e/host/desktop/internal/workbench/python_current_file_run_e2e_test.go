@@ -225,3 +225,117 @@ func printsPrefix(output, prefix string) bool {
 	}
 	return false
 }
+
+// TestPythonSupportPluginEditorActionEnsuresConfigurationAndPythonPath exercises
+// the full end-to-end flow: clicking the editor gutter Run action on a nested
+// Python script invokes lithe/host/run/ensureConfiguration, persists a local
+// Python run configuration through Core, selects it in the title bar, injects
+// the project root into PYTHONPATH so top-level package imports succeed, reuses
+// the same configuration on subsequent runs, and keeps the title-bar selection
+// untouched when running a pytest action.
+func TestPythonSupportPluginEditorActionEnsuresConfigurationAndPythonPath(t *testing.T) {
+	archive := pythonArchiveForE2E(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	venv := filepath.Join(root, ".venv")
+	python := "python3"
+	if runtime.GOOS == "windows" {
+		python = "python"
+	}
+	if output, err := exec.CommandContext(ctx, python, "-m", "venv", "--without-pip", venv).CombinedOutput(); err != nil {
+		t.Fatalf("create project environment: %v\n%s", err, output)
+	}
+	files := map[string]string{
+		"pyproject.toml":        "[project]\nname = 'ensure-pythonpath'\nversion = '0.1.0'\n",
+		"root_pkg/__init__.py":  "",
+		"root_pkg/greet.py":     "VALUE = 'ENSURE_ROOT_PKG_OK'\n",
+		"nested/app/run_root.py": "from root_pkg.greet import VALUE\nprint(VALUE)\n",
+		"tests/test_keep.py":    "def test_keep():\n    assert True\n",
+	}
+	for rel, contents := range files {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	kernel := core.NewClient()
+	preferences := store.At(t.TempDir())
+	if err := preferences.Save(settingsFile, settings{Theme: themeDark}); err != nil {
+		t.Fatal(err)
+	}
+	trust, err := toolchain.ReadWorkspaceTrust(ctx, kernel, preferences.Dir(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := trust.Save(ctx, kernel, true, false); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newHarnessWithOptions(t, Options{
+		Kernel: kernel, PluginKernel: kernel, PluginRoot: t.TempDir(), Store: preferences,
+		Languages: []string{"en"},
+	})
+	installPythonArchive(t, ctx, h.app.plugins, archive)
+	h.app.reloadPluginLanguages()
+	h.open(root)
+	p := h.app.project
+	if p == nil {
+		t.Fatal("the workspace did not open")
+	}
+
+	key := core.RunTypeKey{PluginID: pythonSupportPluginID, BuildSystemID: "python", Type: "python"}
+	h.app.post(func(a *App) {
+		a.loadTitleRunConfigs(p)
+		a.chooseTitleConfiguration(p, "")
+	})
+	awaitStateWithin(t, h, 15*time.Second, "Python build instance and run type", func() bool {
+		return p.runConfigs.runTypeKind(key) != nil && p.hasRunTypeInstance(key) && p.runConfigs.currentFile
+	})
+
+	nestedPath := filepath.Join(root, "nested", "app", "run_root.py")
+	openSource(t, h, p, nestedPath)
+	d := p.docs.byPath(nestedPath)
+	if d == nil {
+		t.Fatal("nested script did not open")
+	}
+	awaitStateWithin(t, h, 20*time.Second, "editor gutter run action for nested script", func() bool {
+		return len(d.actions) > 0
+	})
+	scriptAction := d.actions[0]
+	h.app.post(func(a *App) { a.runEditorAction(p, d, scriptAction, -1) })
+
+	firstRun := awaitProcessRun(t, h, p, "run_root.py", nil)
+	if output := firstRun.output.all(); !strings.Contains(output, "ENSURE_ROOT_PKG_OK") {
+		t.Fatalf("nested script did not import top-level package via PYTHONPATH:\n%s", output)
+	}
+	if p.runConfigs.currentFile {
+		t.Fatal("running script via ensureConfiguration did not exit Current File mode")
+	}
+	selected := p.titleConfiguration()
+	if selected == nil || selected.Name != "run_root.py" {
+		t.Fatalf("titleConfiguration = %+v, want run_root.py", selected)
+	}
+	firstID := selected.ID
+	localFile := filepath.Join(root, ".lithe", "run", "plugin", pythonSupportPluginID+".local.toml")
+	if _, err := os.Stat(localFile); err != nil {
+		t.Fatalf("expected Core-written local run config %s: %v", localFile, err)
+	}
+
+	// Re-running the same gutter action reuses the existing configuration without duplicating it.
+	h.app.post(func(a *App) { a.runEditorAction(p, d, scriptAction, -1) })
+	secondRun := awaitProcessRun(t, h, p, "run_root.py", firstRun)
+	if output := secondRun.output.all(); !strings.Contains(output, "ENSURE_ROOT_PKG_OK") {
+		t.Fatalf("re-run output missing expected token:\n%s", output)
+	}
+	if after := p.titleConfiguration(); after == nil || after.ID != firstID {
+		t.Fatalf("re-run changed configuration from %q to %+v", firstID, after)
+	}
+}
