@@ -12,20 +12,20 @@ permissions:
 
 jobs:
   # Build both architectures together to reuse downloads and build scripts.
-  # Darwin needs the Apple SDK. Native execution stays in CI's commands and host-e2e jobs.
+  # Native macOS and Windows execution stays in CI's commands job.
   package:
-    runs-on: ${{ matrix.system == 'darwin' && 'macos-15-intel' || 'ubuntu-24.04-arm' }}
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        system: ${{ fromJSON(github.event.pull_request.draft && '["linux","windows"]' || '["linux","windows","darwin"]') }}
         include:
           - system: linux
             targets: aarch64-unknown-linux-musl, x86_64-unknown-linux-musl
           - system: windows
             targets: aarch64-pc-windows-msvc, x86_64-pc-windows-msvc
-        # Adding a Darwin include would schedule a Mac even for a draft.
+          - system: darwin
+            targets: aarch64-apple-darwin, x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -33,16 +33,15 @@ jobs:
           node-version: 22
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
-          targets: ${{ matrix.targets || 'aarch64-apple-darwin, x86_64-apple-darwin' }}
-      - name: Test the native ARM Linux or Intel Mac backend
-        if: inputs.tag == '' && matrix.system != 'windows'
+          targets: ${{ matrix.targets }}
+      - name: Test the native ARM Linux backend
+        if: inputs.tag == '' && matrix.system == 'linux'
         run: cargo test --locked --manifest-path backend/Cargo.toml
       - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2
         if: matrix.system == 'windows'
         with:
           tool: cargo-xwin@0.25.0
-      - name: Use the runner's LLVM tools for MSVC and musl
-        if: runner.os == 'Linux'
+      - name: Use the runner's LLVM tools
         run: echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
       - uses: actions/cache@v4
         if: matrix.system == 'windows'
@@ -54,10 +53,23 @@ jobs:
         if: matrix.system == 'windows'
         run: cargo xwin cache xwin
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        if: matrix.system == 'linux'
+        if: matrix.system != 'windows'
         with:
           version: '0.15.2'
           use-cache: false
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2
+        if: matrix.system == 'darwin'
+        with:
+          tool: cargo-zigbuild@0.25.1
+      - name: Install the ad-hoc signer
+        if: matrix.system == 'darwin'
+        run: |
+          cd "$RUNNER_TEMP"
+          archive=apple-codesign-0.29.0-aarch64-unknown-linux-musl
+          curl -fsSL --retry 3 --max-time 180 "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/0.29.0/$archive.tar.gz" -o rcodesign.tar.gz
+          echo '4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f  rcodesign.tar.gz' | sha256sum -c -
+          tar -xzf rcodesign.tar.gz "$archive/rcodesign"
+          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
       - name: Install native musl headers and compiler
         if: matrix.system == 'linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
@@ -86,6 +98,14 @@ jobs:
               echo "::error::$backend requires a separate compiler runtime"
               exit 1
             fi
+          done
+      - name: Check signed Mac backends
+        if: matrix.system == 'darwin'
+        run: |
+          for platform in arm64 x64; do
+            backend=".artifacts/stage/darwin-$platform/io.github.lithe-idea.python-support/bin/lithe-python-backend"
+            llvm-lipo "$backend" -verify_arch "${platform/x64/x86_64}"
+            llvm-objdump --macho --private-headers "$backend" | grep LC_CODE_SIGNATURE
           done
       - name: Verify archives
         run: node --test --test-timeout=60000 scripts/package/archives.test.mjs

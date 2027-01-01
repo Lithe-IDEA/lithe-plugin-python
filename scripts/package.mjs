@@ -244,7 +244,7 @@ export async function packagePlatforms({ platforms, expectTag, cleanDist = false
     chmodSync(pyreflyDest, 0o755);
 
     const backendDest = join(stagePackageDir, backendPath(platform));
-    copyFileSync(buildBackend(ROOT, platform), backendDest);
+    buildBackend(ROOT, platform, backendDest);
     chmodSync(backendDest, 0o755);
     const noticesDest = join(stagePackageDir, "RUST-THIRD-PARTY-NOTICES.txt");
     writeFileSync(noticesDest, notices, "utf8");
