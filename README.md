@@ -143,6 +143,8 @@ Pyrefly 和 debugpy 的启动结果由 Lithe 记在插件的日志通道。debug
 需要 Node.js 22+、Rust 1.100.0+ 和对应的 target（`rustup target add`）。上游的 Pyrefly、debugpy、Tomli、Packaging 按 `vendor-lock.json`
 的 SHA-256 下载到 `.cache/`，可以复制到其他工作树复用。
 
+CI 在 ARM64 Ubuntu 上用 `cargo-xwin` 和 LLVM 生成两个 Windows 包，用 `musl-gcc` 和 Zig 编译两个 Linux 目标的 tree-sitter。Intel Mac 上的 Apple SDK 生成两个 macOS 包。PR 和 main 在原生 Windows、Linux 和 macOS 上运行命令测试，发版时验证六个 ZIP。
+
 ```bash
 cargo test --locked --manifest-path backend/Cargo.toml       # 后端单元测试
 node scripts/package.mjs --platform darwin-arm64             # 不带 --platform 时打六个平台

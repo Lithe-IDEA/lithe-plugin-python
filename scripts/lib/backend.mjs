@@ -35,7 +35,10 @@ function cargo(root, args) {
 
 export function buildBackend(root, platform) {
   const target = rustTarget(platform);
+  // cargo-xwin configures clang-cl for tree-sitter and links the MSVC target.
+  const useXwin = process.platform === "linux" && target.endsWith("-windows-msvc");
   const messages = cargo(root, [
+    ...(useXwin ? ["xwin"] : []),
     "build", "--locked", "--release", "--target", target, "--message-format=json-render-diagnostics",
     "--manifest-path", "backend/Cargo.toml",
   ]);

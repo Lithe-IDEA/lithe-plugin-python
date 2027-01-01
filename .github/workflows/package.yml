@@ -11,68 +11,87 @@ permissions:
   contents: read
 
 jobs:
-  platforms:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      package: ${{ steps.matrix.outputs.package }}
-    steps:
-      - id: matrix
-        env:
-          FULL: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
-        run: |
-          if [[ "$FULL" == true ]]; then
-            echo 'package={"include":[{"os":"macos-latest","platform":"darwin-arm64","target":"aarch64-apple-darwin"},{"os":"macos-15-intel","platform":"darwin-x64","target":"x86_64-apple-darwin"},{"os":"ubuntu-latest","platform":"linux-x64","target":"x86_64-unknown-linux-musl"},{"os":"ubuntu-24.04-arm","platform":"linux-arm64","target":"aarch64-unknown-linux-musl"},{"os":"windows-latest","platform":"windows-x64","target":"x86_64-pc-windows-msvc"},{"os":"windows-11-arm","platform":"windows-arm64","target":"aarch64-pc-windows-msvc"}]}' >> "$GITHUB_OUTPUT"
-          else
-            echo 'package={"include":[{"os":"ubuntu-latest","platform":"linux-x64","target":"x86_64-unknown-linux-musl"}]}' >> "$GITHUB_OUTPUT"
-          fi
-
+  # Build both architectures together to reuse downloads and build scripts.
+  # Darwin needs the Apple SDK. Native execution stays in CI's commands and host-e2e jobs.
   package:
-    needs: platforms
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    runs-on: ${{ matrix.system == 'darwin' && 'macos-15-intel' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.platforms.outputs.package) }}
+      matrix:
+        system: ${{ fromJSON(github.event.pull_request.draft && '["linux","windows"]' || '["linux","windows","darwin"]') }}
+        include:
+          - system: linux
+            targets: aarch64-unknown-linux-musl, x86_64-unknown-linux-musl
+          - system: windows
+            targets: aarch64-pc-windows-msvc, x86_64-pc-windows-msvc
+        # Adding a Darwin include would schedule a Mac even for a draft.
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Configure Rust
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          rustup toolchain install 1.100.0 --profile minimal --target "$TARGET"
-          rustup override set 1.100.0
-      - name: Test backend
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: ${{ matrix.targets || 'aarch64-apple-darwin, x86_64-apple-darwin' }}
+      - name: Test the native ARM Linux or Intel Mac backend
+        if: inputs.tag == '' && matrix.system != 'windows'
         run: cargo test --locked --manifest-path backend/Cargo.toml
-      - name: Install musl C toolchain for native Linux builds
-        if: endsWith(matrix.target, '-unknown-linux-musl')
-        shell: bash
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2
+        if: matrix.system == 'windows'
+        with:
+          tool: cargo-xwin@0.25.0
+      - name: Use the runner's LLVM tools for MSVC and musl
+        if: runner.os == 'Linux'
+        run: echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        if: matrix.system == 'windows'
+        with:
+          path: ~/.cache/cargo-xwin/xwin
+          key: cargo-xwin-0.25.0-msvc-x64-arm64
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: matrix.system == 'linux'
+        with:
+          version: '0.15.2'
+          use-cache: false
+      - name: Install native musl headers and compiler
+        if: matrix.system == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Assemble both archives
         env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
-          cc_var="CC_${TARGET//-/_}"
-          printf '%s=%s\n' "$cc_var" "musl-gcc" >> "$GITHUB_ENV"
-      - name: Assemble plugin archive
-        shell: bash
-        env:
-          PLATFORM: ${{ matrix.platform }}
+          SYSTEM: ${{ matrix.system }}
           TAG: ${{ inputs.tag }}
+          # Only tree-sitter needs a C compiler. Rust links both static musl binaries with rust-lld.
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CC_x86_64_unknown_linux_musl: zig cc
+          CFLAGS_x86_64_unknown_linux_musl: --target=x86_64-linux-musl
+          AR_x86_64_unknown_linux_musl: llvm-ar
         run: |
-          args=(--platform "$PLATFORM")
+          args=(--platform "$SYSTEM-arm64" --platform "$SYSTEM-x64")
           if [[ -n "$TAG" ]]; then
             args+=(--expect-tag "$TAG")
           fi
           node scripts/package.mjs "${args[@]}"
-      - name: Verify archive
+      - name: Check Windows runtime dependencies
+        if: matrix.system == 'windows'
+        run: |
+          for backend in .artifacts/stage/windows-{x64,arm64}/io.github.lithe-idea.python-support/bin/lithe-python-backend.exe; do
+            llvm-objdump -p "$backend" > "$RUNNER_TEMP/imports.txt"
+            grep -i 'DLL Name:' "$RUNNER_TEMP/imports.txt"
+            if grep -Ei 'DLL Name:.*(VCRUNTIME|MSVCP|libgcc|libstdc|libwinpthread)' "$RUNNER_TEMP/imports.txt"; then
+              echo "::error::$backend requires a separate compiler runtime"
+              exit 1
+            fi
+          done
+      - name: Verify archives
         run: node --test --test-timeout=60000 scripts/package/archives.test.mjs
       - uses: actions/upload-artifact@v4
         with:
-          name: python-support-archive-${{ matrix.platform }}
-          path: dist/python-support-*-${{ matrix.platform }}.zip
+          name: python-support-archive-${{ matrix.system }}-x64
+          path: dist/python-support-*-${{ matrix.system }}-x64.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-support-archive-${{ matrix.system }}-arm64
+          path: dist/python-support-*-${{ matrix.system }}-arm64.zip
           if-no-files-found: error

@@ -86,6 +86,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # The packaging jobs run unit tests on Linux ARM64 and Intel Mac.
+      # Run the remaining targets here before exercising the shipped ZIP.
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - name: Test the native backend
+        run: cargo test --locked --manifest-path backend/Cargo.toml
       - name: Install pytest for live test-discovery and execution checks
         run: python -m pip install --disable-pip-version-check pytest
       - uses: actions/download-artifact@v4
