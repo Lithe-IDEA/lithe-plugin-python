@@ -49,6 +49,10 @@ jobs:
         with:
           path: ~/.cache/cargo-xwin/xwin
           key: cargo-xwin-0.25.0-msvc-x64-arm64
+      # Keep the first SDK download outside the per-build Cargo timeout.
+      - name: Prepare the Windows SDK and CRT
+        if: matrix.system == 'windows'
+        run: cargo xwin cache xwin
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         if: matrix.system == 'linux'
         with:

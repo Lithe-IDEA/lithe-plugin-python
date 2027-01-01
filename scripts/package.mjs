@@ -90,6 +90,27 @@ export function manifestForPlatform(baseManifest, platform, lock) {
   return clone;
 }
 
+// Synchronous cross-builds can leave an idle HTTP connection open for minutes.
+// Use a fresh connection and retry a broken transfer once, before verifying the digest.
+async function downloadArtifact(url, filename) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetch(url, {
+        headers: { connection: "close" },
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
+      return Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      const detail = error.cause?.message ?? error.message;
+      if (attempt === 2 || !(error instanceof TypeError || error.name === "TimeoutError")) {
+        throw new Error(`Failed to download ${filename}: ${detail}`, { cause: error });
+      }
+      console.warn(`Retrying ${filename} after a failed download: ${detail}`);
+    }
+  }
+}
+
 async function ensureCachedArtifact({ cacheDir, filename, url, expectedSha256 }) {
   mkdirSync(cacheDir, { recursive: true });
   const target = join(cacheDir, filename);
@@ -101,11 +122,7 @@ async function ensureCachedArtifact({ cacheDir, filename, url, expectedSha256 })
     rmSync(target, { force: true });
   }
 
-  const response = await fetch(url, { redirect: "follow" });
-  if (!response.ok) {
-    throw new Error(`Failed to download ${url}: HTTP ${response.status} ${response.statusText}`);
-  }
-  const bytes = Buffer.from(await response.arrayBuffer());
+  const bytes = await downloadArtifact(url, filename);
   const actual = sha256Buffer(bytes);
   if (actual !== expectedSha256) {
     throw new Error(`SHA-256 mismatch for ${filename} from ${url}: expected ${expectedSha256}, got ${actual}`);
