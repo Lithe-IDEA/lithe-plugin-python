@@ -1,6 +1,6 @@
 // Compiles the package-local Rust backend and collects its dependency licenses.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 const targets = Object.freeze({
@@ -22,9 +22,10 @@ export function rustTarget(platform) {
   return target;
 }
 
-function cargo(root, args) {
+function cargo(root, args, env = process.env) {
   return execFileSync(process.env.CARGO || "cargo", args, {
     cwd: root,
+    env,
     encoding: "utf8",
     timeout: 10 * 60 * 1000,
     maxBuffer: 16 * 1024 * 1024,
@@ -33,20 +34,31 @@ function cargo(root, args) {
   });
 }
 
-export function buildBackend(root, platform) {
+export function buildBackend(root, platform, destination) {
   const target = rustTarget(platform);
   // cargo-xwin configures clang-cl for tree-sitter and links the MSVC target.
   const useXwin = process.platform === "linux" && target.endsWith("-windows-msvc");
+  const useZig = process.platform === "linux" && target.endsWith("-apple-darwin");
+  const env = { ...process.env };
+  if (useZig) {
+    env.MACOSX_DEPLOYMENT_TARGET ??= "11.0";
+    // Reserve room for the x86_64 signature load command.
+    env.RUSTFLAGS = [env.RUSTFLAGS, "-C link-arg=-Wl,-headerpad,0x1000"].filter(Boolean).join(" ");
+  }
   const messages = cargo(root, [
     ...(useXwin ? ["xwin"] : []),
-    "build", "--locked", "--release", "--target", target, "--message-format=json-render-diagnostics",
+    useZig ? "zigbuild" : "build", "--locked", "--release", "--target", target, "--message-format=json-render-diagnostics",
     "--manifest-path", "backend/Cargo.toml",
-  ]);
+  ], env);
   const artifact = messages.trim().split("\n").map((line) => JSON.parse(line))
     .find((event) => event.reason === "compiler-artifact"
       && event.target.name === "lithe-python-backend" && event.executable);
   if (!artifact) throw new Error(`Cargo did not produce an executable for ${target}`);
-  return artifact.executable;
+  if (useZig) {
+    execFileSync("rcodesign", ["sign", artifact.executable, destination], { stdio: "inherit", timeout: 60_000 });
+  } else {
+    copyFileSync(artifact.executable, destination);
+  }
 }
 
 export function dependencyNotices(root) {
